@@ -17,16 +17,16 @@ object ReleaseListParser {
     fun parseTagsFromAtom(xml: String, expectedOwner: String, expectedRepo: String): List<String> {
         if (xml.isBlank() || xml.length > 1_000_000) return emptyList()
         val prefix = "/$expectedOwner/$expectedRepo/releases/tag/"
+        // Android's built-in XML parser throws ParserConfigurationException on several Xerces SAX flags.
+        // Block DOCTYPE up front and route external entities to an empty EntityResolver (JAXP-safe everywhere).
+        if (xml.contains("<!DOCTYPE", ignoreCase = true)) return emptyList()
         return try {
             val factory = DocumentBuilderFactory.newInstance().apply {
                 isNamespaceAware = true
-                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-                setFeature("http://xml.org/sax/features/external-general-entities", false)
-                setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-                setXIncludeAware(false)
-                setExpandEntityReferences(false)
             }
-            val doc = factory.newDocumentBuilder().parse(org.xml.sax.InputSource(StringReader(xml)))
+            val builder = factory.newDocumentBuilder()
+            builder.setEntityResolver { _, _ -> org.xml.sax.InputSource(StringReader("")) }
+            val doc = builder.parse(org.xml.sax.InputSource(StringReader(xml)))
             val entries = doc.getElementsByTagNameNS("*", "entry")
             val out = LinkedHashSet<String>()
             for (i in 0 until entries.length) {

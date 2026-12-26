@@ -4,7 +4,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -13,12 +12,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.prworkspace.app.core.update.ApkDownloadState
 
 @Composable
@@ -30,10 +34,10 @@ fun AppUpdateDialogHost(viewModel: AppUpdateViewModel) {
         viewModel.checkOnLaunchIfNeeded()
     }
 
-    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
-        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.onResumeCheckInstallPermission()
             }
         }
@@ -41,11 +45,34 @@ fun AppUpdateDialogHost(viewModel: AppUpdateViewModel) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    AppUpdateDialogContent(
+        state = state,
+        onDismissLater = { viewModel.dismissLater() },
+        onDismissStatus = { viewModel.dismissStatusMessage() },
+        onConfirmAction = {
+            when {
+                state.installPermissionNeeded -> viewModel.handOffToInstallerIfPermitted()
+                state.downloadState is ApkDownloadState.ReadyToInstall -> viewModel.handOffToInstallerIfPermitted()
+                else -> viewModel.startDownloadAndInstall()
+            }
+        },
+        onOpenRelease = { url -> openUrlInBrowser(context, url) },
+    )
+}
+
+@Composable
+fun AppUpdateDialogContent(
+    state: UpdateUiState,
+    onDismissLater: () -> Unit,
+    onDismissStatus: () -> Unit,
+    onConfirmAction: () -> Unit,
+    onOpenRelease: (String) -> Unit,
+) {
     val update = state.availableUpdate
     if (state.showUpdateDialog && update != null) {
         val isDownloading = state.downloadState is ApkDownloadState.Downloading || state.downloadState is ApkDownloadState.Verifying
         AlertDialog(
-            onDismissRequest = { if (!isDownloading) viewModel.dismissLater() },
+            onDismissRequest = { if (!isDownloading) onDismissLater() },
             title = { Text("Update available") },
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
@@ -56,9 +83,18 @@ fun AppUpdateDialogHost(viewModel: AppUpdateViewModel) {
                     Text("Commit: ${update.commitSha}  •  ${update.releaseTag}", style = MaterialTheme.typography.bodySmall)
                     if (update.releaseNotes.isNotBlank()) {
                         Spacer(Modifier.height(8.dp))
-                        Text(update.releaseNotes.take(1200), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            update.releaseNotes.take(1200),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(
+                        onClick = { onOpenRelease(update.releaseHtmlUrl) },
+                        modifier = Modifier.testTag("update_open_release_button"),
+                    ) { Text("Open release in browser") }
+
                     Text(
                         "Downloaded APK is checked for SHA-256 integrity and matching package/signature before Android's installer opens. Android may ask you to confirm — updates never install silently.",
                         style = MaterialTheme.typography.bodySmall,
@@ -98,16 +134,7 @@ fun AppUpdateDialogHost(viewModel: AppUpdateViewModel) {
                 }
             },
             confirmButton = {
-                TextButton(
-                    onClick = {
-                        when {
-                            state.installPermissionNeeded -> viewModel.handOffToInstallerIfPermitted()
-                            state.downloadState is ApkDownloadState.ReadyToInstall -> viewModel.handOffToInstallerIfPermitted()
-                            else -> viewModel.startDownloadAndInstall()
-                        }
-                    },
-                    enabled = !isDownloading,
-                ) {
+                TextButton(onClick = onConfirmAction, enabled = !isDownloading) {
                     Text(
                         when {
                             state.installPermissionNeeded -> "Check permission & install"
@@ -118,21 +145,18 @@ fun AppUpdateDialogHost(viewModel: AppUpdateViewModel) {
                     )
                 }
             },
+            // Keep dismissButton a single button — multi-button Columns in AlertDialog slots overlap on narrow screens.
             dismissButton = {
-                Column {
-                    TextButton(onClick = { openUrlInBrowser(context, update.releaseHtmlUrl) }) { Text("Open release") }
-                    TextButton(onClick = { viewModel.dismissLater() }, enabled = !isDownloading) { Text("Later") }
-                }
+                TextButton(onClick = onDismissLater, enabled = !isDownloading) { Text("Later") }
             },
         )
     } else if (state.installEventMessage != null) {
-        val message = state.installEventMessage.orEmpty()
         AlertDialog(
-            onDismissRequest = { viewModel.dismissStatusMessage() },
+            onDismissRequest = onDismissStatus,
             title = { Text("App update") },
-            text = { Text(message) },
+            text = { Text(state.installEventMessage.orEmpty()) },
             confirmButton = {
-                TextButton(onClick = { viewModel.dismissStatusMessage() }) { Text("OK") }
+                TextButton(onClick = onDismissStatus) { Text("OK") }
             },
         )
     }

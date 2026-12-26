@@ -193,7 +193,7 @@ class UpdateRepository @Inject constructor(
             // (not api.github.com REST, so unaffected by shared-IP API rate limits).
             val feedUrl = "https://github.com/$owner/$repo/releases.atom"
             val xml = withContext(Dispatchers.IO) {
-                executeSafeHttpsGet(feedUrl, maxBytes = 512L * 1024L) { stream ->
+                executeSafeHttpsGet(feedUrl, maxBytes = 512L * 1024L, acceptHeader = "application/atom+xml, application/xml;q=0.9, */*;q=0.5") { stream ->
                     String(stream.readBytesBounded(512 * 1024), Charsets.UTF_8)
                 }
             } ?: throw e
@@ -249,6 +249,7 @@ class UpdateRepository @Inject constructor(
     private suspend fun <T> executeSafeHttpsGet(
         initialUrl: String,
         maxBytes: Long,
+        acceptHeader: String = "application/octet-stream, application/json;q=0.9, */*;q=0.1",
         readBlock: (java.io.InputStream) -> T,
     ): T? = withContext(Dispatchers.IO) {
         var currentUrl = initialUrl
@@ -259,7 +260,7 @@ class UpdateRepository @Inject constructor(
             }
             val request = Request.Builder()
                 .url(currentUrl)
-                .header("Accept", "application/octet-stream, application/json;q=0.9, */*;q=0.1")
+                .header("Accept", acceptHeader)
                 .header("User-Agent", "PRWorkspace-Android-Updater")
                 .get()
                 .build()
