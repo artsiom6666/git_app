@@ -138,12 +138,16 @@ jobs:
           AAPT="$BUILD_TOOLS_DIR/aapt"
 
           "$APKSIGNER" verify --verbose --print-certs "$OUT_DIR/app-release.apk"
-          # Confirm signing certificate info is present (unsigned APK fails above anyway).
-          "$APKSIGNER" verify --print-certs "$OUT_DIR/app-release.apk" | grep -q "Signer #1 certificate SHA-256 digest"
+          # Capture output into variables so grep never triggers SIGPIPE under pipefail.
+          CERT_INFO=$("$APKSIGNER" verify --print-certs "$OUT_DIR/app-release.apk")
+          grep -E "certificate SHA-256 digest:" <<<"$CERT_INFO"
 
           BADGING=$("$AAPT" dump badging "$OUT_DIR/app-release.apk")
-          echo "$BADGING" | head -1 | grep -q "versionCode='$VERSION_CODE'"
-          echo "$BADGING" | head -1 | grep -q "versionName='$VERSION_NAME'"
+          BADGING_LINE="${BADGING%%$'\n'*}"
+          echo "$BADGING_LINE"
+          grep -q "name='com.prworkspace.app'" <<<"$BADGING_LINE"
+          grep -q "versionCode='$VERSION_CODE'" <<<"$BADGING_LINE"
+          grep -q "versionName='$VERSION_NAME'" <<<"$BADGING_LINE"
 
           SHA256=$(sha256sum "$OUT_DIR/app-release.apk" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
           printf '%s  %s\n' "$SHA256" "app-release.apk" > "$OUT_DIR/checksums.txt"
@@ -168,6 +172,8 @@ jobs:
           with open(os.path.join(out_dir, "app-release.apk"), "rb") as f:
               digest = hashlib.sha256(f.read()).hexdigest()
           assert meta["schemaVersion"] == 1
+          assert meta["versionCode"] == int(os.environ["VERSION_CODE"])
+          assert meta["versionName"] == os.environ["VERSION_NAME"]
           assert meta["apkAssetName"] == "app-release.apk"
           assert meta["apkSha256"] == digest and meta["apkSha256"] == meta["apkSha256"].lower()
           assert meta["minSdk"] == 26
