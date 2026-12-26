@@ -71,6 +71,16 @@ Also set repository **Variables** (optional, plain public text):
 - Release assets have stable names: `app-release.apk`, `release-metadata.json`, `checksums.txt`.
 - Releases are non-draft, non-prerelease GitHub Releases. The app selects the **highest `versionCode`** among valid published releases rather than trusting the mutable "latest" flag (an older build finishing late cannot supersede a newer one).
 
+## Release signing certificate fingerprint (verified)
+
+Release `v0.1.0-dev.2` was built by `.github/workflows/release.yml` (run `52004464625`) and signed with your keystore. Its signing certificate SHA-256 fingerprint was independently verified with `apksigner` on the published APK:
+
+- **SHA-256 certificate digest:** `285d7a3a2a5a954ecc0321245a77ebc9ee5dbd8cbc23d68af7d929e3a9e3db87`
+- Key size / scheme: 4096-bit RSA, APK Signature Scheme v2 verified (minSdk 26 only requires v2+)
+- Signature algorithm/package in published metadata: `com.prworkspace.app`, `versionCode: 2`
+
+Every subsequent release **must** use this same certificate. Android's `PackageInstaller` rejects upgrades signed with a different key (`STATUS_FAILURE_INCOMPATIBLE`), which the app surfaces to the user as a signature mismatch message. Verify any new keystore before replacing GitHub secrets.
+
 ## 5. Token permissions users need
 
 ### GitHub Cloud (fine-grained PAT recommended)
