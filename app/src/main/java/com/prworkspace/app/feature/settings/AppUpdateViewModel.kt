@@ -210,13 +210,20 @@ class AppUpdateViewModel @Inject constructor(
             apkInstaller.openUnknownSourcesSettings()
             return
         }
-        try {
-            _state.value = _state.value.copy(installPermissionNeeded = false, downloadState = ApkDownloadState.ReadyToInstall(apk, ""))
-            apkInstaller.installViaSession(apk)
-        } catch (e: Exception) {
-            _state.value = _state.value.copy(
-                installEventMessage = "Could not hand off to Android installer: ${e.message ?: "error"}"
-            )
+        _state.value = _state.value.copy(
+            installPermissionNeeded = false,
+            downloadState = ApkDownloadState.ReadyToInstall(apk, ""),
+            installEventMessage = "Handing off to Android installer…",
+        )
+        // Session write + fsync of a multi-MB APK must not run on the main thread.
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                apkInstaller.installViaSession(apk)
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(
+                    installEventMessage = "Could not hand off to Android installer: ${e.message ?: e.javaClass.simpleName}"
+                )
+            }
         }
     }
 
