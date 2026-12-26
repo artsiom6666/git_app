@@ -237,7 +237,7 @@ class E2ECacheAndScreenshotTest {
             comments = listOf(
                 Comment(
                     id = "g1", authorId = "rev-2", authorName = "reviewer.jane",
-                    body = "Thanks for tackling this — **looks close**, just check the inline note on clearing buffers.\n\n- Reproduced locally\n- Need buffer wipe check",
+                    body = "Thanks for tackling this — **looks close** — fix `CharArray` wipe in `tools/mutations/api.mjs` and check [guidelines](https://example.com/docs).\n\n- Reproduced locally\n- Need buffer wipe check",
                     createdAt = 1_700_000_030_000L,
                 )
             ),
@@ -251,14 +251,15 @@ class E2ECacheAndScreenshotTest {
         val screen = mutableStateOf(0)
 
         composeRule.setContent {
-            PrWorkspaceTheme(mode = ThemeMode.LIGHT) {
-                val s = when (screen.value) {
+            val mode = if (screen.value == 3) ThemeMode.DARK else ThemeMode.LIGHT
+            PrWorkspaceTheme(mode = mode) {
+                val base = when (screen.value) {
                     0 -> noOpDetailActionsState(details, PrDetailTab.FILES, files, "core/security/TokenVault.kt", mapOf("core/security/TokenVault.kt" to diffState))
                     1 -> noOpDetailActionsState(details, PrDetailTab.CONVERSATION, mergeDialog = true)
                     else -> noOpDetailActionsState(details, PrDetailTab.CONVERSATION)
                 }
                 PrDetailScreen(
-                    state = s,
+                    state = base,
                     lineWrap = false,
                     onBack = {}, onRefresh = {}, onSelectTab = {}, onCommentDraftChange = {}, onPostComment = {},
                     onLoadMoreFiles = {}, onOpenFile = {}, onCloseSelectedFile = {}, onRetryFileDiff = {},
@@ -280,6 +281,8 @@ class E2ECacheAndScreenshotTest {
         saveScreenshot("merge_dialog")
         screen.value = 2
         saveScreenshot("conversation_screen")
+        screen.value = 3
+        saveScreenshot("conversation_dark")
         assertTrue(true)
     }
 }
