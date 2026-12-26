@@ -49,13 +49,14 @@ class ApkInstaller(private val context: Context) {
                 session.fsync(out)
             }
 
-            // Deliver result to an internal Activity PendingIntent so system starts it directly
-            // and BAL allows launching the user's confirmation screen afterwards.
-            val callbackIntent = Intent(context, PackageInstallerResultActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            // Broadcast PendingIntent delivery is never blocked by Activity BAL hardening (unlike system-sent
+            // Activity PendingIntents). Receiver handles confirmation via UI or foreground start.
+            val callbackIntent = Intent(context, PackageInstallerResultReceiver::class.java).apply {
+                action = PackageInstallerResultReceiver.ACTION_INSTALL_RESULT
+                `package` = context.packageName
             }
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            val pendingIntent = PendingIntent.getActivity(context, sessionId, callbackIntent, flags)
+            val pendingIntent = PendingIntent.getBroadcast(context, sessionId, callbackIntent, flags)
             session.commit(pendingIntent.intentSender)
         } catch (e: Exception) {
             try {

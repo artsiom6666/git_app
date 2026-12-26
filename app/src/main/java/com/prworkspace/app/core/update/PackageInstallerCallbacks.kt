@@ -1,11 +1,10 @@
 package com.prworkspace.app.core.update
 
-import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
-import android.os.Bundle
 import com.prworkspace.app.core.common.Redactor
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -16,6 +15,7 @@ data class PackageInstallEvent(
     val isSuccess: Boolean,
     val isPendingUserAction: Boolean,
     val message: String,
+    val confirmIntent: Intent? = null,
 )
 
 object PackageInstallerEvents {
@@ -23,6 +23,30 @@ object PackageInstallerEvents {
     val events: SharedFlow<PackageInstallEvent> = _events.asSharedFlow()
     internal fun emit(event: PackageInstallEvent) {
         _events.tryEmit(event)
+    }
+}
+
+/** Tracks whether a MainActivity window is currently visible (used for safe direct foreground launches). */
+object AppForegroundTracker {
+    @Volatile
+    var isInForeground: Boolean = false
+}
+
+/** Holds pending system confirmation Intent across configuration rotation (cleared once consumed). */
+object PendingInstallConfirmationStore {
+    @Volatile
+    private var stored: Intent? = null
+
+    fun set(intent: Intent?) {
+        stored = intent
+    }
+
+    fun peek(): Intent? = stored
+
+    fun consume(): Intent? {
+        val current = stored
+        stored = null
+        return current
     }
 }
 
@@ -77,64 +101,72 @@ object InstallStatusFormatter {
 }
 
 /**
- * Non-exported, translucent trampoline Activity used as the PackageInstaller session status PendingIntent.
+ * Non-exported BroadcastReceiver receiving PackageInstaller session status callbacks.
  *
- * Why not a BroadcastReceiver? Android 10+ Background Activity Launch (BAL) rules block starting
- * CONFIRM_INSTALL activities from a background BroadcastReceiver. When the PackageInstaller system
- * service delivers session results to an Activity PendingIntent, the system starts this Activity
- * directly; from here we are in a foreground Activity context and can launch user confirmation safely.
+ * Broadcast PendingIntents from PackageInstaller are never blocked by Activity BAL rules (unlike Activity
+ * PendingIntents sent by system UIDs which Android 14/15 BAL hardening can block before onCreate).
+ * For STATUS_PENDING_USER_ACTION we never rely solely on receiver-side startActivity:
+ * - if app is foreground we try immediate startActivity,
+ * - and always surface confirmIntent to UI so a user tap on "Confirm in Android" launches it from foreground UI.
  */
-class PackageInstallerResultActivity : Activity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        handleStatusIntent(intent)
-        finish()
+class PackageInstallerResultReceiver : BroadcastReceiver() {
+    companion object {
+        const val ACTION_INSTALL_RESULT = "com.prworkspace.app.action.INSTALL_RESULT"
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        handleStatusIntent(intent)
-        finish()
-    }
-
-    private fun handleStatusIntent(source: Intent) {
-        val status = source.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
-        val rawMessage = source.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != ACTION_INSTALL_RESULT) return
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        val rawMessage = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
 
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             val confirmIntent: Intent? = if (Build.VERSION.SDK_INT >= 33) {
-                source.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
             } else {
                 @Suppress("DEPRECATION")
-                source.getParcelableExtra(Intent.EXTRA_INTENT)
+                intent.getParcelableExtra(Intent.EXTRA_INTENT)
             }
-            if (confirmIntent != null) {
+
+            if (confirmIntent != null && AppForegroundTracker.isInForeground) {
                 confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 try {
-                    startActivity(confirmIntent)
+                    context.startActivity(confirmIntent)
+                    PendingInstallConfirmationStore.set(null)
                     PackageInstallerEvents.emit(
-                        PackageInstallEvent(status, false, true, "Android install confirmation dialog opened — review and confirm to continue.")
+                        PackageInstallEvent(
+                            status,
+                            isSuccess = false,
+                            isPendingUserAction = true,
+                            message = "Android install confirmation dialog opened — confirm Update to finish.",
+                            confirmIntent = null,
+                        )
                     )
-                } catch (e: Exception) {
-                    val msg = "Could not open Android install confirmation: ${Redactor.redact(e.message)}"
-                    InstallStatusFormatter.recordLastResult(applicationContext, PackageInstallEvent(status, false, false, msg))
-                    PackageInstallerEvents.emit(PackageInstallEvent(status, false, false, msg))
+                    return
+                } catch (_: Exception) {
+                    // Fall through to explicit user-tap confirmation button below.
                 }
-            } else {
-                val msg = "System did not provide a confirmation intent for this install."
-                InstallStatusFormatter.recordLastResult(applicationContext, PackageInstallEvent(status, false, false, msg))
-                PackageInstallerEvents.emit(PackageInstallEvent(status, false, false, msg))
             }
+
+            if (confirmIntent != null) PendingInstallConfirmationStore.set(confirmIntent)
+            val message = if (confirmIntent != null) {
+                "System requires confirmation — tap \"Confirm in Android\" to continue installation."
+            } else {
+                "System did not provide a confirmation intent — tap Install to retry installer handoff."
+            }
+            PackageInstallerEvents.emit(
+                PackageInstallEvent(status, false, true, message, confirmIntent = confirmIntent)
+            )
             return
         }
 
+        PendingInstallConfirmationStore.set(null)
         val event = PackageInstallEvent(
             statusCode = status,
             isSuccess = status == PackageInstaller.STATUS_SUCCESS,
             isPendingUserAction = false,
             message = InstallStatusFormatter.describeStatus(status, rawMessage),
         )
-        InstallStatusFormatter.recordLastResult(applicationContext, event)
+        InstallStatusFormatter.recordLastResult(context, event)
         PackageInstallerEvents.emit(event)
     }
 }

@@ -1,6 +1,7 @@
 package com.prworkspace.app.feature.settings
 
 import android.content.Context
+import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.prworkspace.app.core.update.ApkDownloadState
@@ -28,6 +29,7 @@ data class UpdateUiState(
     val installPermissionNeeded: Boolean = false,
     val installEventMessage: String? = null,
     val installedVersionLabel: String = "",
+    val pendingSystemConfirmIntent: Intent? = null,
 )
 
 @HiltViewModel
@@ -55,18 +57,27 @@ class AppUpdateViewModel @Inject constructor(
                 val current = _state.value
                 if (event.isSuccess) {
                     pendingApkFile = null
+                    com.prworkspace.app.core.update.PendingInstallConfirmationStore.set(null)
                     _state.value = current.copy(
                         downloadState = ApkDownloadState.Idle,
                         showUpdateDialog = false,
                         availableUpdate = null,
                         installPermissionNeeded = false,
+                        pendingSystemConfirmIntent = null,
                         installEventMessage = event.message,
                         installedVersionLabel = "Installing new version…",
                     )
                 } else if (!event.isPendingUserAction) {
-                    _state.value = current.copy(installEventMessage = event.message)
+                    com.prworkspace.app.core.update.PendingInstallConfirmationStore.set(null)
+                    _state.value = current.copy(
+                        pendingSystemConfirmIntent = null,
+                        installEventMessage = event.message,
+                    )
                 } else {
-                    _state.value = current.copy(installEventMessage = "System confirmation shown — confirm the install in Android's dialog.")
+                    _state.value = current.copy(
+                        installEventMessage = event.message,
+                        pendingSystemConfirmIntent = event.confirmIntent ?: current.pendingSystemConfirmIntent,
+                    )
                 }
             }
         }
@@ -158,8 +169,35 @@ class AppUpdateViewModel @Inject constructor(
         }
     }
 
+    /** Explicit user-tap action: launches pending system CONFIRM_INSTALL intent from foreground UI (never BAL-blocked). */
+    fun confirmSystemInstall() {
+        val confirm = _state.value.pendingSystemConfirmIntent
+            ?: com.prworkspace.app.core.update.PendingInstallConfirmationStore.consume()
+        if (confirm == null) {
+            // Nothing stored (e.g. process recreated) — re-run installer handoff cleanly.
+            handOffToInstallerIfPermitted()
+            return
+        }
+        com.prworkspace.app.core.update.PendingInstallConfirmationStore.set(null)
+        try {
+            confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(confirm)
+            _state.value = _state.value.copy(
+                pendingSystemConfirmIntent = null,
+                installEventMessage = "Android confirmation dialog opened — confirm Update in the system installer.",
+            )
+        } catch (e: Exception) {
+            _state.value = _state.value.copy(
+                installEventMessage = "Could not open Android confirmation: ${e.message ?: e.javaClass.simpleName}",
+            )
+        }
+    }
+
     fun handOffToInstallerIfPermitted(file: File? = pendingApkFile) {
-        val apk = file ?: return
+        val apk = file ?: run {
+            startDownloadAndInstall()
+            return
+        }
         if (!apk.isFile) {
             _state.value = _state.value.copy(installEventMessage = "Verified APK is missing — download again.")
             return

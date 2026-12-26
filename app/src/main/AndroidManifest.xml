@@ -35,11 +35,9 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".core.update.PackageInstallerResultActivity"
-            android:excludeFromRecents="true"
-            android:exported="false"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <receiver
+            android:name=".core.update.PackageInstallerResultReceiver"
+            android:exported="false" />
 
         <provider
             android:name="androidx.startup.InitializationProvider"
