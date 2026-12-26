@@ -78,6 +78,7 @@ Release `v0.1.0-dev.2` was built by `.github/workflows/release.yml` (run `520044
 - **SHA-256 certificate digest:** `285d7a3a2a5a954ecc0321245a77ebc9ee5dbd8cbc23d68af7d929e3a9e3db87`
 - Key size / scheme: 4096-bit RSA, APK Signature Scheme v2 verified (minSdk 26 only requires v2+)
 - Signature algorithm/package in published metadata: `com.prworkspace.app`, `versionCode: 2`
+- **Devices on `v0.1.0-dev.7` or older:** install `v0.1.0-dev.8` or newer manually once (`https://github.com/artsiom6666/git_app/releases` -> `app-release.apk`, or `adb install -r app-release.apk`). On Android 14/15 those older builds' own `PackageInstaller` Activity `PendingIntent` callback is BAL-blocked during self-update, so an in-app update started from `<= dev.7` silently never opens the system confirmation dialog. Upgrades install in place with the same certificate and keep all workspaces and tokens. From `dev.8` onward, updates are handed off with a Broadcast `PendingIntent` callback (`PackageInstallerResultReceiver`) and a UI **Confirm in Android** fallback.
 
 Every subsequent release **must** use this same certificate. Android's `PackageInstaller` rejects upgrades signed with a different key (`STATUS_FAILURE_INCOMPATIBLE`), which the app surfaces to the user as a signature mismatch message. Verify any new keystore before replacing GitHub secrets.
 
