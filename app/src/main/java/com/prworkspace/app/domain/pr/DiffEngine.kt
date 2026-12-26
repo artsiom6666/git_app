@@ -123,6 +123,8 @@ object DiffEngine {
         config: DiffBudgetConfig = DiffBudgetConfig(),
         sessionBudget: SessionDiffBudget? = null,
         fileKnownGenerated: Boolean = false,
+        patchBodyOnly: Boolean = false,
+        shouldStop: () -> Boolean = { false },
     ): FileDiffState {
         val counting = CountingInputStream(input)
         val sessionLimit = sessionBudget?.limitBytes() ?: config.maxSessionDownloadBytes
@@ -134,9 +136,9 @@ object DiffEngine {
             config.maxLineChars,
         )
 
-        var startedSection = false
-        var inTargetSection = false
-        var targetFileSeen = false
+        var startedSection = patchBodyOnly
+        var inTargetSection = patchBodyOnly
+        var targetFileSeen = patchBodyOnly
         var binary = false
         var locallyTruncated = false
         var truncationReason: String? = null
@@ -179,6 +181,7 @@ object DiffEngine {
         }
 
         while (true) {
+            if (shouldStop()) break
             if (inTargetSection && stopIfBudget()) break
 
             val raw = reader.readLine()
@@ -210,7 +213,7 @@ object DiffEngine {
                     }
                 }
                 if (!inTargetSection) {
-                    if (stopIfBudget() && targetPath == null) break
+                    if (stopIfBudget()) break
                     continue
                 }
             } else if (raw.text.startsWith("diff --git ")) {
@@ -346,8 +349,12 @@ object DiffEngine {
                 )
             }
             return FileDiffState.Unavailable(
-                DiffUnavailableReason.NOT_FOUND,
-                "No patch content was found for this file in the diff stream.",
+                if (budgetStopped) DiffUnavailableReason.OVERSIZED else DiffUnavailableReason.NOT_FOUND,
+                if (budgetStopped) {
+                    truncationReason ?: "Diff stream exceeded local scan budget before reaching this file"
+                } else {
+                    "No patch content was found for this file in the diff stream."
+                },
             )
         }
 

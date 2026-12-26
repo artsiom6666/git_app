@@ -289,7 +289,7 @@ class PrDetailViewModel @javax.inject.Inject constructor(
             p.loadFileDiff(pr, file, sessionBudget, config)
         } catch (e: Throwable) {
             if (e is kotlinx.coroutines.CancellationException) throw e
-            FileDiffState.Error(Redactor.redact(e.message ?: "Failed to load diff"))
+            FileDiffState.Error(Redactor.redact(e.message ?: e.javaClass.simpleName ?: "Failed to load diff"))
         }
     }
 

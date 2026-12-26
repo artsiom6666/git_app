@@ -208,7 +208,7 @@ suspend fun <T> streamProviderBody(
     providerHint: String = "",
     openCall: suspend () -> retrofit2.Response<okhttp3.ResponseBody>,
     parse: (java.io.InputStream) -> T,
-): T {
+): T = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
     val response = openCall()
     if (!response.isSuccessful) {
         val err = try {
@@ -221,7 +221,7 @@ suspend fun <T> streamProviderBody(
         throw ProviderException.fromHttp(response.code(), err, response.headers().toMultimap(), providerHint)
     }
     val body = response.body() ?: throw ProviderException.ServerException("Empty diff stream.", response.code())
-    body.byteStream().use { stream -> return parse(stream) }
+    body.byteStream().use { stream -> parse(stream) }
 }
 
 fun createBaseOkHttpClient(): OkHttpClient = OkHttpClient.Builder()

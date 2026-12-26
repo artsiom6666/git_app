@@ -839,9 +839,17 @@ private fun FileDiffTab(
                 item("error") {
                     Card(Modifier.fillMaxWidth().padding(12.dp)) {
                         Column(Modifier.padding(12.dp)) {
+                            Text("Could not load diff", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.height(4.dp))
                             Text(diffState.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                             Spacer(Modifier.height(8.dp))
-                            Button(onClick = onRetry) { Text("Retry") }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = onRetry) { Text("Retry") }
+                                val html = file?.webUrl ?: state.details?.pr?.htmlUrl
+                                if (html != null) {
+                                    OutlinedButton(onClick = { openUrlInBrowser(ctx, html) }) { Text("Open in provider") }
+                                }
+                            }
                         }
                     }
                 }

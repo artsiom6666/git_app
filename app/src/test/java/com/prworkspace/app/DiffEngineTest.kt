@@ -169,4 +169,15 @@ diff --git a/a.txt b/a.txt
         budget.extendBudget(100_000)
         assertTrue(budget.limitBytes() >= 100_512L)
     }
+
+    @Test
+    fun `patchBodyOnly parses inline files patch starting at hunk header without diff --git`() {
+        val patchBody = "@@ -10,2 +10,3 @@\n keep\n-old\n+new one\n+new two\n"
+        val state = DiffEngine.parseFilePatch(patchBody.byteInputStream(), targetPath = "src/export.ts", patchBodyOnly = true) as FileDiffState.Loaded
+        assertFalse(state.isProviderTruncated)
+        assertFalse(state.isLocallyTruncated)
+        val adds = state.lines.filter { it.kind == DiffLineKind.ADDITION }
+        assertEquals(listOf(11, 12), adds.map { it.newLineNumber })
+        assertTrue(adds.all { it.commentable && it.inlineTarget?.path == "src/export.ts" })
+    }
 }

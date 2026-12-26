@@ -529,6 +529,7 @@ class BitbucketProvider(
         val sourceSha = pr.sourceSha?.ifBlank { null } ?: pr.sourceBranch
         // Three-dot semantics via commit range; per-path query avoids downloading other files.
         val spec = "$targetSha..$sourceSha"
+        val parentJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
         return try {
             val state = streamProviderBody(providerHint = "bitbucket", openCall = {
                 api.getPathDiff(ws, slug, spec, file.path, binary = true)
@@ -539,6 +540,8 @@ class BitbucketProvider(
                     config = config,
                     sessionBudget = sessionBudget,
                     fileKnownGenerated = file.isGenerated,
+                    patchBodyOnly = false,
+                    shouldStop = { parentJob?.isActive == false },
                 )
             }
             if (state is FileDiffState.Loaded && cacheKey != null) diffCache?.write(cacheKey, state)
@@ -546,7 +549,7 @@ class BitbucketProvider(
         } catch (c: CancellationException) {
             throw c
         } catch (e: Exception) {
-            FileDiffState.Error(Redactor.redact(e.message ?: "Failed to load file diff"), retryable = true)
+            FileDiffState.Error(Redactor.redact(e.message ?: e.javaClass.simpleName ?: "Failed to load file diff"), retryable = true)
         }
     }
 
