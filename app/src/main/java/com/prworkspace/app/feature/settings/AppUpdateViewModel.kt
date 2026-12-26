@@ -112,7 +112,7 @@ class AppUpdateViewModel @Inject constructor(
             is UpdateCheckResult.SkippedNotDue -> _state.value.copy(isChecking = false, statusMessage = null, installedVersionLabel = installedLabel)
             is UpdateCheckResult.Error -> _state.value.copy(
                 isChecking = false,
-                statusMessage = if (showUpToDateMessage || _state.value.statusMessage == null) "Update check failed: ${result.message}" else _state.value.statusMessage,
+                statusMessage = if (showUpToDateMessage || _state.value.statusMessage == null) result.message else _state.value.statusMessage,
                 installedVersionLabel = installedLabel,
             )
         }

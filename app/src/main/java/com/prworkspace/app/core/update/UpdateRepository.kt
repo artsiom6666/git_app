@@ -103,11 +103,11 @@ class UpdateRepository @Inject constructor(
             return UpdateCheckResult.SkippedNotDue
         }
 
-        preferenceStore.setLastUpdateCheckAt(now)
         return try {
-            val releases = fetchReleasesFromNetwork()
-            writeCachedReleases(releases.second)
-            val best = resolveBestUpdate(releases.first, networkMetadata = true)
+            val releases = fetchReleasesForUpdate()
+            // Throttle automatic launch checks only after a check actually succeeded (never lock out retries on 403/offline).
+            preferenceStore.setLastUpdateCheckAt(now)
+            val best = resolveBestUpdate(releases, networkMetadata = true)
             if (best != null) {
                 if (!manual && best.versionCode == laterDismissedVersionInSession) {
                     UpdateCheckResult.SkippedNotDue
@@ -120,15 +120,19 @@ class UpdateRepository @Inject constructor(
         } catch (c: CancellationException) {
             throw c
         } catch (e: Exception) {
-            // Fall back to cached releases if network fails on manual check.
-            if (manual) {
-                val cached = readCachedReleases()
-                if (cached != null) {
-                    val best = resolveBestUpdate(cached, networkMetadata = false)
-                    if (best != null) return UpdateCheckResult.Available(best, fromCache = true)
+            val message = when {
+                e is RateLimitedHttpException -> {
+                    val mins = e.resetEpochSec?.let { ((it * 1000L - clock.nowMillis()) / 60_000L).coerceAtLeast(0L) }
+                    if (mins != null) {
+                        "GitHub's unauthenticated API rate limit is exhausted on this network (HTTP 403). It resets in ~$mins min — retry then or switch to mobile data."
+                    } else {
+                        "GitHub's unauthenticated API rate limit is exhausted on this network (HTTP 403). Retry after reset or switch to mobile data."
+                    }
                 }
+                else -> "Update check failed: ${Redactor.redact(e.message ?: "Could not check for updates")}".take(240)
             }
-            UpdateCheckResult.Error(Redactor.redact(e.message ?: "Could not check for updates").take(240))
+            // Note: 6h lastUpdateCheckAt timestamp is NOT advanced on failure so launch checks retry next launch.
+            UpdateCheckResult.Error(message)
         }
     }
 
@@ -177,7 +181,30 @@ class UpdateRepository @Inject constructor(
         }
     }
 
-    private suspend fun fetchReleasesFromNetwork(): Pair<List<GitHubReleaseInfo>, String> {
+    private suspend fun fetchReleasesForUpdate(): List<GitHubReleaseInfo> {
+        val owner = BuildConfig.UPDATE_REPOSITORY_OWNER
+        val repo = BuildConfig.UPDATE_REPOSITORY_NAME
+        try {
+            val (list, rawJson) = fetchReleasesFromRest()
+            writeCachedReleases(rawJson)
+            return list
+        } catch (e: RateLimitedHttpException) {
+            // Fallback: public github.com releases Atom feed + deterministic release download URLs
+            // (not api.github.com REST, so unaffected by shared-IP API rate limits).
+            val feedUrl = "https://github.com/$owner/$repo/releases.atom"
+            val xml = withContext(Dispatchers.IO) {
+                executeSafeHttpsGet(feedUrl, maxBytes = 512L * 1024L) { stream ->
+                    String(stream.readBytesBounded(512 * 1024), Charsets.UTF_8)
+                }
+            } ?: throw e
+            val tags = ReleaseListParser.parseTagsFromAtom(xml, owner, repo)
+            val fallback = ReleaseListParser.buildFallbackReleases(tags, owner, repo)
+            if (fallback.isEmpty()) throw e
+            return fallback
+        }
+    }
+
+    private suspend fun fetchReleasesFromRest(): Pair<List<GitHubReleaseInfo>, String> {
         val owner = BuildConfig.UPDATE_REPOSITORY_OWNER
         val repo = BuildConfig.UPDATE_REPOSITORY_NAME
         val url = "https://api.github.com/repos/$owner/$repo/releases?per_page=30"
@@ -248,7 +275,14 @@ class UpdateRepository @Inject constructor(
                     continue
                 }
                 if (!response.isSuccessful) {
-                    throw IllegalStateException("GitHub returned HTTP ${response.code}")
+                    val code = response.code
+                    val remaining = response.header("X-RateLimit-Remaining")
+                    val resetEpoch = response.header("X-RateLimit-Reset")?.toLongOrNull()
+                    val retryAfter = response.header("Retry-After")?.toLongOrNull()
+                    if (code == 429 || (code == 403 && (remaining == "0" || retryAfter != null))) {
+                        throw RateLimitedHttpException(code, resetEpoch, "GitHub returned HTTP $code")
+                    }
+                    throw IllegalStateException("GitHub returned HTTP $code")
                 }
                 val body = response.body ?: return@withContext null
                 val contentLength = response.header("Content-Length")?.toLongOrNull()
@@ -427,6 +461,8 @@ class UpdateRepository @Inject constructor(
             null
         }
     }
+
+    private class RateLimitedHttpException(val code: Int, val resetEpochSec: Long?, message: String) : IllegalStateException(message)
 
     companion object {
         fun java.io.InputStream.readBytesBounded(maxBytes: Int): ByteArray {
