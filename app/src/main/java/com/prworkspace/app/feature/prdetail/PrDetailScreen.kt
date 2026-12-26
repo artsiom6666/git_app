@@ -1,13 +1,17 @@
 package com.prworkspace.app.feature.prdetail
 
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import android.net.Uri
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,6 +22,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -58,18 +64,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.prworkspace.app.core.common.OperationState
+import kotlinx.coroutines.flow.distinctUntilChanged
 import com.prworkspace.app.core.common.RelativeTime
 import com.prworkspace.app.core.model.ChangedFile
 import com.prworkspace.app.core.model.Comment
@@ -84,7 +94,7 @@ import com.prworkspace.app.core.model.ReviewEventState
 import com.prworkspace.app.feature.settings.openUrlInBrowser
 import com.prworkspace.app.ui.theme.LocalSemantic
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun PrDetailScreen(
     state: PrDetailUiState,
@@ -123,10 +133,31 @@ fun PrDetailScreen(
     onClearExternalUrl: () -> Unit,
 ) {
     val context = LocalContext.current
-    val containerSize = androidx.compose.ui.platform.LocalWindowInfo.current.containerSize
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    val isWide = with(density) { containerSize.width.toDp() } >= 600.dp
     val details = state.details
+    val pagerState = rememberPagerState(initialPage = state.selectedTab.ordinal, pageCount = { PrDetailTab.entries.size })
+    val latestSelectedTab by rememberUpdatedState(state.selectedTab)
+
+    BackHandler(enabled = state.selectedTab == PrDetailTab.FILES && state.selectedFilePath != null) {
+        onCloseSelectedFile()
+    }
+
+    // Swipe between tabs -> sync ViewModel selectedTab (and lazy-load files when Files becomes current).
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.currentPage }
+            .distinctUntilChanged()
+            .collect { page ->
+                if (page != latestSelectedTab.ordinal) {
+                    onSelectTab(PrDetailTab.entries[page])
+                }
+            }
+    }
+
+    // Tab tap or programmatic change -> animate pager to that page (never fight an in-progress swipe).
+    LaunchedEffect(state.selectedTab, pagerState) {
+        if (!pagerState.isScrollInProgress && pagerState.currentPage != state.selectedTab.ordinal) {
+            pagerState.animateScrollToPage(state.selectedTab.ordinal)
+        }
+    }
 
     LaunchedEffect(state.externalUrlToOpen) {
         val url = state.externalUrlToOpen
@@ -203,41 +234,26 @@ fun PrDetailScreen(
 
                 val caps = details?.capabilities
                 val running = state.actionState is OperationState.Running
-                if (isWide) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedButton(onClick = { onSelectTab(PrDetailTab.CONVERSATION) }, enabled = !running) { Text("Comment") }
-                        OutlinedButton(onClick = onApprove, enabled = !running && (caps?.canApprove != false)) { Text("Approve") }
-                        OutlinedButton(onClick = onRequestChanges, enabled = !running && (caps?.canRequestChanges != false)) { Text("Request changes") }
-                        Button(onClick = { onOpenMergeDialog(MergeStrategy.MERGE_COMMIT) }, enabled = !running) { Text("Merge") }
-                        OutlinedButton(onClick = { onOpenMergeDialog(MergeStrategy.SQUASH) }, enabled = !running && (caps?.canSquash != false)) { Text("Squash and merge") }
-                        UpdateBranchButton(state, onRequestUpdateBranch, running)
-                    }
-                } else {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            OutlinedButton(onClick = { onSelectTab(PrDetailTab.CONVERSATION) }, enabled = !running) { Text("Comment") }
-                            OutlinedButton(onClick = onApprove, enabled = !running && (caps?.canApprove != false)) { Text("Approve") }
-                            OutlinedButton(onClick = onRequestChanges, enabled = !running && (caps?.canRequestChanges != false)) { Text("Request changes") }
-                            Button(onClick = { onOpenMergeDialog(MergeStrategy.MERGE_COMMIT) }, enabled = !running) { Text("Merge") }
-                            OutlinedButton(onClick = { onOpenMergeDialog(MergeStrategy.SQUASH) }, enabled = !running && (caps?.canSquash != false)) { Text("Squash") }
-                            UpdateBranchButton(state, onRequestUpdateBranch, running)
-                        }
-                    }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    OutlinedButton(onClick = { onSelectTab(PrDetailTab.CONVERSATION) }, enabled = !running) { Text("Comment") }
+                    OutlinedButton(onClick = onApprove, enabled = !running && (caps?.canApprove != false)) { Text("Approve") }
+                    OutlinedButton(onClick = onRequestChanges, enabled = !running && (caps?.canRequestChanges != false)) { Text("Request changes") }
+                    Button(onClick = { onOpenMergeDialog(MergeStrategy.MERGE_COMMIT) }, enabled = !running) { Text("Merge") }
+                    OutlinedButton(onClick = { onOpenMergeDialog(MergeStrategy.SQUASH) }, enabled = !running && (caps?.canSquash != false)) { Text("Squash and merge") }
+                    UpdateBranchButton(state, onRequestUpdateBranch, running)
                 }
             }
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            TabRow(selectedTabIndex = state.selectedTab.ordinal) {
+            TabRow(selectedTabIndex = pagerState.currentPage) {
                 PrDetailTab.entries.forEach { tab ->
                     Tab(
-                        selected = state.selectedTab == tab,
+                        selected = pagerState.currentPage == tab.ordinal,
                         onClick = { onSelectTab(tab) },
                         text = { Text(tab.title, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
                     )
@@ -252,6 +268,7 @@ fun PrDetailScreen(
                         Text(
                             state.errorMessage ?: "Showing cached details (offline or not yet synced).",
                             style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f),
                         )
                         TextButton(onClick = onRefresh) { Text("Retry") }
@@ -273,38 +290,48 @@ fun PrDetailScreen(
                             Button(onClick = onRefresh) { Text("Retry") }
                         }
                     }
-                    state.selectedTab == PrDetailTab.CONVERSATION -> {
-                        ConversationTab(
-                            state = state,
-                            nowMillis = System.currentTimeMillis(),
-                            onCommentDraftChange = onCommentDraftChange,
-                            onPostComment = onPostComment,
-                        )
-                    }
-                    state.selectedTab == PrDetailTab.FILES -> {
-                        if (viewingFilePath == null) {
-                            FilesListTab(state = state, onOpenFile = onOpenFile, onLoadMoreFiles = onLoadMoreFiles)
-                        } else {
-                            val file = state.files.firstOrNull { it.path == viewingFilePath }
-                            FileDiffTab(
-                                filePath = viewingFilePath,
-                                file = file,
-                                diffState = state.fileDiffs[viewingFilePath] ?: FileDiffState.NotLoaded,
-                                renderedCount = state.renderedLineCounts[viewingFilePath] ?: 1000,
-                                inlineComments = details.inlineComments.filter { it.path == viewingFilePath },
-                                supportsInline = details.capabilities.supportsInlineComments,
-                                lineWrap = lineWrap,
-                                state = state,
-                                onBackToFiles = onCloseSelectedFile,
-                                onRetry = { if (file != null) onRetryFileDiff(file) },
-                                onShowMoreLines = { onShowMoreLines(viewingFilePath) },
-                                onExtendBudget = onExtendBudget,
-                                onOpenInlineComment = onOpenInlineComment,
-                            )
+                    else -> {
+                        HorizontalPager(
+                            state = pagerState,
+                            modifier = Modifier.fillMaxSize().testTag("pr_detail_pager"),
+                            beyondViewportPageCount = 1,
+                        ) { page ->
+                            when (PrDetailTab.entries[page]) {
+                                PrDetailTab.CONVERSATION -> {
+                                    ConversationTab(
+                                        state = state,
+                                        nowMillis = System.currentTimeMillis(),
+                                        onCommentDraftChange = onCommentDraftChange,
+                                        onPostComment = onPostComment,
+                                    )
+                                }
+                                PrDetailTab.FILES -> {
+                                    if (state.selectedFilePath == null) {
+                                        FilesListTab(state = state, onOpenFile = onOpenFile, onLoadMoreFiles = onLoadMoreFiles)
+                                    } else {
+                                        val file = state.files.firstOrNull { it.path == state.selectedFilePath }
+                                        FileDiffTab(
+                                            filePath = state.selectedFilePath!!,
+                                            file = file,
+                                            diffState = state.fileDiffs[state.selectedFilePath!!] ?: FileDiffState.NotLoaded,
+                                            renderedCount = state.renderedLineCounts[state.selectedFilePath!!] ?: 1000,
+                                            inlineComments = details.inlineComments.filter { it.path == state.selectedFilePath },
+                                            supportsInline = details.capabilities.supportsInlineComments,
+                                            lineWrap = lineWrap,
+                                            state = state,
+                                            onBackToFiles = onCloseSelectedFile,
+                                            onRetry = { if (file != null) onRetryFileDiff(file) },
+                                            onShowMoreLines = { onShowMoreLines(state.selectedFilePath!!) },
+                                            onExtendBudget = onExtendBudget,
+                                            onOpenInlineComment = onOpenInlineComment,
+                                        )
+                                    }
+                                }
+                                PrDetailTab.COMMITS -> {
+                                    CommitsTab(state = state, onLoadMore = onLoadMoreCommits)
+                                }
+                            }
                         }
-                    }
-                    state.selectedTab == PrDetailTab.COMMITS -> {
-                        CommitsTab(state = state, onLoadMore = onLoadMoreCommits)
                     }
                 }
             }
@@ -639,7 +666,7 @@ private fun FilesListTab(state: PrDetailUiState, onOpenFile: (ChangedFile) -> Un
         item("files_summary") {
             Column {
                 Text(
-                    "Changed files (${state.files.size} loaded) — tap a file to load its diff",
+                    "Changed files (${state.files.size} loaded) — tap View or a file to open its diff",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -682,20 +709,28 @@ private fun FilesListTab(state: PrDetailUiState, onOpenFile: (ChangedFile) -> Un
         }
 
         items(items = state.files, key = { it.path }) { file ->
-            Card(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Card(
+                onClick = { onOpenFile(file) },
+                modifier = Modifier.fillMaxWidth().testTag("file_card_${file.path}"),
+            ) {
+                Row(Modifier.fillMaxWidth().padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text(file.path, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text(file.path, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurface)
                         Spacer(Modifier.height(2.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(file.status.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text("+${file.additions}", style = MaterialTheme.typography.labelSmall, color = LocalSemantic.success)
                             Text("−${file.deletions}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
-                            if (file.isBinary) Text("Binary", style = MaterialTheme.typography.labelSmall)
-                            if (file.isGenerated) Text("Generated", style = MaterialTheme.typography.labelSmall)
+                            if (file.isBinary) Text("Binary", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (file.isGenerated) Text("Generated", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    Text("View", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    TextButton(
+                        onClick = { onOpenFile(file) },
+                        modifier = Modifier.testTag("file_view_button_${file.path}"),
+                    ) {
+                        Text("View")
+                    }
                 }
             }
         }

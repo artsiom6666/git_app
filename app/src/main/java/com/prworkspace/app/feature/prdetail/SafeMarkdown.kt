@@ -234,6 +234,7 @@ fun SafeMarkdownView(markdown: String, modifier: Modifier = Modifier) {
     var pendingLink by remember { mutableStateOf<String?>(null) }
     val blocks = remember(markdown) { SafeMarkdown.parseBlocks(markdown) }
     val linkColor = MaterialTheme.colorScheme.primary
+    val textColor = MaterialTheme.colorScheme.onSurface
     val codeBg = MaterialTheme.colorScheme.surfaceVariant
 
     CompositionLocalProvider(LocalOnExternalLinkClick provides { url -> pendingLink = url }) {
@@ -241,7 +242,7 @@ fun SafeMarkdownView(markdown: String, modifier: Modifier = Modifier) {
             blocks.forEach { block ->
                 when (block) {
                     is MarkdownBlock.ParagraphBlock -> {
-                        MarkdownRichText(block.spans, MaterialTheme.typography.bodyMedium, linkColor, codeBg)
+                        MarkdownRichText(block.spans, MaterialTheme.typography.bodyMedium, textColor, linkColor, codeBg)
                         Spacer(Modifier.height(6.dp))
                     }
                     is MarkdownBlock.HeadingBlock -> {
@@ -251,13 +252,14 @@ fun SafeMarkdownView(markdown: String, modifier: Modifier = Modifier) {
                             else -> MaterialTheme.typography.titleSmall
                         }
                         Spacer(Modifier.height(4.dp))
-                        MarkdownRichText(block.spans, style, linkColor, codeBg, defaultBold = true)
+                        MarkdownRichText(block.spans, style, textColor, linkColor, codeBg, defaultBold = true)
                         Spacer(Modifier.height(6.dp))
                     }
                     is MarkdownBlock.ListItemBlock -> {
                         MarkdownRichText(
                             spans = listOf(MarkdownSpan("  ".repeat((block.depth - 1).coerceAtLeast(0)) + block.marker + "  ")) + block.spans,
                             style = MaterialTheme.typography.bodyMedium,
+                            textColor = textColor,
                             linkColor = linkColor,
                             codeBg = codeBg,
                         )
@@ -277,7 +279,7 @@ fun SafeMarkdownView(markdown: String, modifier: Modifier = Modifier) {
                         Row {
                             Surface(color = MaterialTheme.colorScheme.primary, modifier = Modifier.width(3.dp).height(20.dp)) {}
                             Spacer(Modifier.width(8.dp))
-                            MarkdownRichText(block.spans, MaterialTheme.typography.bodyMedium, linkColor, codeBg, defaultItalic = true)
+                            MarkdownRichText(block.spans, MaterialTheme.typography.bodyMedium, textColor, linkColor, codeBg, defaultItalic = true)
                         }
                         Spacer(Modifier.height(6.dp))
                     }
@@ -319,6 +321,7 @@ fun SafeMarkdownView(markdown: String, modifier: Modifier = Modifier) {
 private fun MarkdownRichText(
     spans: List<MarkdownSpan>,
     style: androidx.compose.ui.text.TextStyle,
+    textColor: androidx.compose.ui.graphics.Color,
     linkColor: androidx.compose.ui.graphics.Color,
     codeBg: androidx.compose.ui.graphics.Color,
     defaultBold: Boolean = false,
@@ -333,11 +336,12 @@ private fun MarkdownRichText(
             val weight = if (span.bold || defaultBold) FontWeight.Bold else FontWeight.Normal
             val italicStyle = if (span.italic || defaultItalic) FontStyle.Italic else FontStyle.Normal
             if (span.linkUrl != null && SafeMarkdown.isSafeExternalLink(span.linkUrl)) {
-                addStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline, fontWeight = weight), start, end)
+                addStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline, fontWeight = weight, fontStyle = italicStyle, fontFamily = if (span.code) FontFamily.Monospace else FontFamily.Default), start, end)
                 addStringAnnotation(tag = "md_url", annotation = span.linkUrl, start = start, end = end)
             } else {
                 addStyle(
                     SpanStyle(
+                        color = textColor,
                         fontWeight = weight,
                         fontStyle = italicStyle,
                         fontFamily = if (span.code) FontFamily.Monospace else FontFamily.Default,
@@ -352,7 +356,7 @@ private fun MarkdownRichText(
 
     ClickableText(
         text = annotated,
-        style = style,
+        style = style.copy(color = textColor),
         onClick = { offset ->
             val annotations = annotated.getStringAnnotations(tag = "md_url", start = offset, end = offset)
             val url = annotations.firstOrNull()?.item

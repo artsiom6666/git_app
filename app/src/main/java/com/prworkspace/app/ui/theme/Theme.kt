@@ -12,7 +12,7 @@ import androidx.compose.ui.graphics.luminance
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
-private val LightColors = lightColorScheme(
+internal val LightColors = lightColorScheme(
     primary = Color(0xFF1D4ED8),
     onPrimary = Color.White,
     primaryContainer = Color(0xFFDBEAFE),
@@ -23,16 +23,22 @@ private val LightColors = lightColorScheme(
     onSecondaryContainer = Color(0xFF0F172A),
     surface = Color(0xFFFFFFFF),
     surfaceVariant = Color(0xFFF1F5F9),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFF8FAFC),
+    surfaceContainer = Color(0xFFF1F5F9),
+    surfaceContainerHigh = Color(0xFFE2E8F0),
+    surfaceContainerHighest = Color(0xFFCBD5E1),
     background = Color(0xFFF8FAFC),
     onSurface = Color(0xFF0F172A),
-    onSurfaceVariant = Color(0xFF475569),
-    outline = Color(0xFFCBD5E1),
+    onSurfaceVariant = Color(0xFF334155),
+    outline = Color(0xFF94A3B8),
     outlineVariant = Color(0xFFE2E8F0),
     error = Color(0xFFB91C1C),
     errorContainer = Color(0xFFFEE2E2),
+    onErrorContainer = Color(0xFF7F1D1D),
 )
 
-private val DarkColors = darkColorScheme(
+internal val DarkColors = darkColorScheme(
     primary = Color(0xFF60A5FA),
     onPrimary = Color(0xFF0B1E3D),
     primaryContainer = Color(0xFF1E3A8A),
@@ -43,13 +49,19 @@ private val DarkColors = darkColorScheme(
     onSecondaryContainer = Color(0xFFF1F5F9),
     surface = Color(0xFF0F172A),
     surfaceVariant = Color(0xFF1E293B),
+    surfaceContainerLowest = Color(0xFF0B1220),
+    surfaceContainerLow = Color(0xFF162236),
+    surfaceContainer = Color(0xFF1C2A40),
+    surfaceContainerHigh = Color(0xFF253550),
+    surfaceContainerHighest = Color(0xFF2F4263),
     background = Color(0xFF020617),
     onSurface = Color(0xFFF1F5F9),
-    onSurfaceVariant = Color(0xFF94A3B8),
-    outline = Color(0xFF475569),
-    outlineVariant = Color(0xFF1E293B),
-    error = Color(0xFFF87171),
+    onSurfaceVariant = Color(0xFFCBD5E1),
+    outline = Color(0xFF64748B),
+    outlineVariant = Color(0xFF263349),
+    error = Color(0xFFFCA5A5),
     errorContainer = Color(0xFF7F1D1D),
+    onErrorContainer = Color(0xFFFEE2E2),
 )
 
 @Immutable
@@ -66,7 +78,7 @@ data class AppSemanticColors(
     val diffHunkText: Color,
 )
 
-private val LightSemantic = AppSemanticColors(
+internal val LightSemantic = AppSemanticColors(
     attention = Color(0xFFB45309),
     onAttention = Color.White,
     attentionContainer = Color(0xFFFEF3C7),
@@ -79,7 +91,7 @@ private val LightSemantic = AppSemanticColors(
     diffHunkText = Color(0xFF1E3A8A),
 )
 
-private val DarkSemantic = AppSemanticColors(
+internal val DarkSemantic = AppSemanticColors(
     attention = Color(0xFFFBBF24),
     onAttention = Color(0xFF1C1917),
     attentionContainer = Color(0xFF422006),
@@ -114,4 +126,13 @@ fun PrWorkspaceTheme(mode: ThemeMode = ThemeMode.SYSTEM, content: @Composable ()
             content = content,
         )
     }
+}
+
+/** WCAG relative-luminance contrast ratio between two opaque colors (pure Compose color math, JVM-safe). */
+fun wcagContrastRatio(foreground: Color, background: Color): Float {
+    val l1 = foreground.luminance().coerceIn(0f, 1f)
+    val l2 = background.luminance().coerceIn(0f, 1f)
+    val lighter = maxOf(l1, l2)
+    val darker = minOf(l1, l2)
+    return (lighter + 0.05f) / (darker + 0.05f)
 }
