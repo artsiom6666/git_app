@@ -192,10 +192,18 @@ jobs:
             echo "::error::Release $TAG already exists. Refusing to overwrite an existing release."
             exit 1
           fi
+          {
+            echo "Automated release for commit $GITHUB_SHA."
+            echo ""
+            echo "- **versionCode:** monotonically increasing build number."
+            echo "- **Verify:** compare app-release.apk SHA-256 against checksums.txt and release-metadata.json."
+            echo "- **In-app updates:** the app selects the highest valid versionCode across published releases and verifies SHA-256 and Android package/signature compatibility before opening the installer."
+          } > "$RUNNER_TEMP/release-notes.md"
+
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "PR Workspace $TAG" \
-            --notes "Automated build of commit \`$GITHUB_SHA\`.\n\n- versionCode: monotonically increasing build number\n- Verify \`app-release.apk\` against \`checksums.txt\` / \`release-metadata.json\`.\n- In-app updates verify SHA-256 and Android package/signature compatibility." \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
             --latest=false \
             "$ASSETS_DIR/app-release.apk" "$ASSETS_DIR/release-metadata.json" "$ASSETS_DIR/checksums.txt"
