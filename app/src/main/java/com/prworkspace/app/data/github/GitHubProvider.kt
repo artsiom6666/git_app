@@ -714,6 +714,62 @@ class GitHubProvider(
             )
         }
         val (owner, repo) = splitRepo(pr.repositoryFullName)
+        val parentJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+
+        var primaryFailure: String? = null
+
+        // Path 1 (preferred when GitHub includes inline patch): fetch this file's patch via paginated /files
+        // and parse on Default dispatcher. Avoids streaming the whole PR diff for one small file.
+        if (file.hasPatch == true) {
+            try {
+                val fromFiles = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    var foundState: FileDiffState? = null
+                    for (page in 1..30) {
+                        if (parentJob?.isActive == false) break
+                        val dtos = executeProviderCall(providerHint = "github", idempotent = true, maxAttempts = 2) {
+                            api.listPullFiles(owner, repo, pr.number, perPage = 100, page = page)
+                        }
+                        val match = dtos.firstOrNull { it.filename == file.path }
+                        if (match != null) {
+                            val patchText = match.patch
+                            if (!patchText.isNullOrEmpty()) {
+                                val patchBytes = patchText.toByteArray(Charsets.UTF_8)
+                                if (patchBytes.size <= config.maxInlinePatchBytes) {
+                                    val parsed = DiffEngine.parseFilePatch(
+                                        input = java.io.ByteArrayInputStream(patchBytes),
+                                        targetPath = file.path,
+                                        config = config,
+                                        sessionBudget = sessionBudget,
+                                        fileKnownGenerated = file.isGenerated,
+                                        patchBodyOnly = true,
+                                        shouldStop = { parentJob?.isActive == false },
+                                    )
+                                    if (parsed is FileDiffState.Loaded && parsed.lines.isNotEmpty()) {
+                                        foundState = parsed
+                                        break
+                                    }
+                                }
+                            }
+                            // Found file but inline patch unusable -> fall back to diff stream.
+                            break
+                        }
+                        if (dtos.size < 100) break
+                    }
+                    foundState
+                }
+                if (fromFiles != null) {
+                    if (fromFiles is FileDiffState.Loaded && cacheKey != null) diffCache?.write(cacheKey, fromFiles)
+                    return fromFiles
+                }
+                primaryFailure = "inline files API had no complete patch"
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                primaryFailure = Redactor.redact(e.message ?: e.javaClass.simpleName ?: "files API error")
+            }
+        }
+
+        // Path 2 (fallback): stream application/vnd.github.diff on IO dispatcher, stop after target file.
         return try {
             val state = streamProviderBody(providerHint = "github", openCall = {
                 api.getPullDiff(owner, repo, pr.number)
@@ -724,6 +780,8 @@ class GitHubProvider(
                     config = config,
                     sessionBudget = sessionBudget,
                     fileKnownGenerated = file.isGenerated,
+                    patchBodyOnly = false,
+                    shouldStop = { parentJob?.isActive == false },
                 )
             }
             if (state is FileDiffState.Loaded && cacheKey != null) diffCache?.write(cacheKey, state)
@@ -731,10 +789,9 @@ class GitHubProvider(
         } catch (c: CancellationException) {
             throw c
         } catch (e: Exception) {
-            FileDiffState.Error(
-                message = Redactor.redact(e.message ?: "Failed to load file diff"),
-                retryable = true,
-            )
+            val detail = Redactor.redact(e.message ?: e.javaClass.simpleName ?: "stream failed")
+            val combined = if (primaryFailure != null) "$detail ($primaryFailure)" else detail
+            FileDiffState.Error(message = combined, retryable = true)
         }
     }
 
