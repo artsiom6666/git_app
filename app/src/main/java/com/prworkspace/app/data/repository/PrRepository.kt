@@ -92,154 +92,192 @@ class PrRepository @Inject constructor(
     suspend fun getCachedPrs(workspaceId: String): List<PullRequestSummary> =
         pullRequestDao.getForWorkspace(workspaceId).map { it.toDomain() }
 
+    private class QueueSliceResult(
+        val syncedKeys: Set<Pair<String, String>> = emptySet(),
+        val errorKey: String? = null,
+        val errorMessage: String? = null,
+        val failure: Throwable? = null,
+        val exhausted: Boolean = false,
+    )
+
     /**
-     * Syncs a single workspace's queues. Never throws provider/network errors to the caller;
-     * per-queue failures are recorded and cached data is preserved and surfaced as stale.
+     * Syncs a single workspace's queues concurrently (Assigned, Authored, All open run in parallel and
+     * merge into Room independently). Never throws provider/network errors to the caller; per-queue
+     * failures are recorded and cached data is preserved and surfaced as stale.
      */
-    suspend fun syncWorkspace(workspaceId: String, maxPagesPerQueue: Int = 4, maxAllOpenPages: Int = 1): WorkspaceSyncReport {
+    suspend fun syncWorkspace(
+        workspaceId: String,
+        maxPagesPerQueue: Int = 4,
+        maxAllOpenPages: Int = 1,
+        maxAssignedPages: Int = maxPagesPerQueue,
+    ): WorkspaceSyncReport {
         val ws = workspaceRepository.getById(workspaceId) ?: return WorkspaceSyncReport(
             workspaceId, WorkspaceHealth.ERROR, mapOf("workspace" to "Workspace not found"), 0,
         )
         if (!ws.enabled) return WorkspaceSyncReport(workspaceId, ws.health, emptyMap(), 0)
 
+        val startedAt = clock.nowMillis()
         workspaceRepository.updateHealth(workspaceId, WorkspaceHealth.SYNCING, ws.lastError)
-
-        val queueErrors = LinkedHashMap<String, String>()
-        val queueFailures = mutableListOf<Throwable>()
-        val syncedCompositeIds = mutableSetOf<Pair<String, String>>()
 
         try {
             val provider = sessionManager.providerFor(workspaceId)
-            val cachedByKey = pullRequestDao.getForWorkspace(workspaceId)
+            val initialCached = pullRequestDao.getForWorkspace(workspaceId)
                 .associateBy { it.repoId to it.prId }
 
-            // Assigned queue (review-requested + assignee)
-            try {
-                var cursor: String? = null
-                var pageIndex = 0
-                var exhausted = false
-                while (pageIndex < maxPagesPerQueue) {
-                    val pageResult = provider.listAssignedPullRequests(cursor, pageSize = 50)
-                    val merged = pageResult.items.map { fresh ->
-                        val key = fresh.repositoryId to fresh.id
-                        syncedCompositeIds.add(key)
-                        PrSummaryMerger.mergeWithCache(fresh, cachedByKey[key]?.toDomain()).toEntity(workspaceId, cachedByKey[key]?.detailSyncedAt)
-                    }
-                    if (merged.isNotEmpty()) pullRequestDao.upsertAll(merged)
-                    pageIndex++
-                    cursor = pageResult.nextCursor
-                    if (!pageResult.hasNext) {
-                        exhausted = true
-                        break
-                    }
-                }
-                syncStateDao.upsert(
-                    QueueSyncStateEntity(workspaceId, "ASSIGNED", cursor, exhausted, clock.nowMillis(), null)
-                )
-            } catch (c: CancellationException) {
-                throw c
-            } catch (e: Throwable) {
-                val msg = Redactor.redact(e.message ?: "Failed to sync assigned PRs")
-                queueErrors["assigned"] = msg
-                queueFailures.add(e)
-                syncStateDao.upsert(QueueSyncStateEntity(workspaceId, "ASSIGNED", null, false, clock.nowMillis(), msg))
-            }
-
-            // Authored queue — base summaries saved first, review details enriched with bounded concurrency.
-            try {
-                var cursor: String? = null
-                var pageIndex = 0
-                var exhausted = false
-                val needsEnrichment = LinkedHashMap<String, PullRequestSummary>()
-                while (pageIndex < maxPagesPerQueue) {
-                    val pageResult = provider.listAuthoredPullRequests(cursor, pageSize = 50)
-                    val mergedPrs = pageResult.items.map { fresh ->
-                        val key = fresh.repositoryId to fresh.id
-                        syncedCompositeIds.add(key)
-                        val merged = PrSummaryMerger.mergeWithCache(fresh, cachedByKey[key]?.toDomain())
-                        if (!merged.reviewStatesLoaded) needsEnrichment["${key.first}:${key.second}"] = merged
-                        merged
-                    }
-                    if (mergedPrs.isNotEmpty()) {
-                        pullRequestDao.upsertAll(mergedPrs.map { it.toEntity(workspaceId, cachedByKey[it.repositoryId to it.id]?.detailSyncedAt) })
-                    }
-                    pageIndex++
-                    cursor = pageResult.nextCursor
-                    if (!pageResult.hasNext) {
-                        exhausted = true
-                        break
-                    }
-                }
-                syncStateDao.upsert(
-                    QueueSyncStateEntity(workspaceId, "AUTHORED", cursor, exhausted, clock.nowMillis(), null)
-                )
-
-                // Enrich authored PRs lacking review states without blocking initial list cache write.
-                val toEnrich = needsEnrichment.values.toList()
-                if (toEnrich.isNotEmpty()) {
+            val slices = coroutineScope {
+                // Assigned queue (review-requested + assignee)
+                val assignedAsync = async {
+                    val sliceKeys = LinkedHashSet<Pair<String, String>>()
                     try {
-                        val enriched = provider.enrichReviewStates(toEnrich)
-                        val existingAfter = pullRequestDao.getForWorkspace(workspaceId).associateBy { it.repoId to it.prId }
-                        val rows = enriched.map { pr ->
-                            pr.copy(reviewStatesLoaded = true).toEntity(
-                                workspaceId,
-                                existingAfter[pr.repositoryId to pr.id]?.detailSyncedAt,
-                            )
+                        var cursor: String? = null
+                        var pageIndex = 0
+                        var exhausted = false
+                        while (pageIndex < maxAssignedPages) {
+                            val pageResult = provider.listAssignedPullRequests(cursor, pageSize = 50)
+                            val merged = pageResult.items.map { fresh ->
+                                val key = fresh.repositoryId to fresh.id
+                                sliceKeys.add(key)
+                                PrSummaryMerger.mergeWithCache(fresh, initialCached[key]?.toDomain())
+                                    .toEntity(workspaceId, initialCached[key]?.detailSyncedAt)
+                            }
+                            if (merged.isNotEmpty()) pullRequestDao.upsertAll(merged)
+                            pageIndex++
+                            cursor = pageResult.nextCursor
+                            if (!pageResult.hasNext) {
+                                exhausted = true
+                                break
+                            }
                         }
-                        if (rows.isNotEmpty()) pullRequestDao.upsertAll(rows)
+                        syncStateDao.upsert(
+                            QueueSyncStateEntity(workspaceId, "ASSIGNED", cursor, exhausted, clock.nowMillis(), null)
+                        )
+                        QueueSliceResult(syncedKeys = sliceKeys, exhausted = exhausted)
                     } catch (c: CancellationException) {
                         throw c
-                    } catch (_: Exception) {
-                        // Non-fatal: queue still displays cached/base review state.
+                    } catch (e: Throwable) {
+                        val msg = Redactor.redact(e.message ?: "Failed to sync assigned PRs")
+                        syncStateDao.upsert(QueueSyncStateEntity(workspaceId, "ASSIGNED", null, false, clock.nowMillis(), msg))
+                        QueueSliceResult(errorKey = "assigned", errorMessage = msg, failure = e, syncedKeys = sliceKeys)
                     }
                 }
-            } catch (c: CancellationException) {
-                throw c
-            } catch (e: Throwable) {
-                val msg = Redactor.redact(e.message ?: "Failed to sync authored PRs")
-                queueErrors["authored"] = msg
-                queueFailures.add(e)
-                syncStateDao.upsert(QueueSyncStateEntity(workspaceId, "AUTHORED", null, false, clock.nowMillis(), msg))
+
+                // Authored queue — base summaries saved first, review details enriched with bounded concurrency.
+                val authoredAsync = async {
+                    val sliceKeys = LinkedHashSet<Pair<String, String>>()
+                    try {
+                        var cursor: String? = null
+                        var pageIndex = 0
+                        var exhausted = false
+                        val needsEnrichment = LinkedHashMap<String, PullRequestSummary>()
+                        while (pageIndex < maxPagesPerQueue) {
+                            val pageResult = provider.listAuthoredPullRequests(cursor, pageSize = 50)
+                            val mergedPrs = pageResult.items.map { fresh ->
+                                val key = fresh.repositoryId to fresh.id
+                                sliceKeys.add(key)
+                                val merged = PrSummaryMerger.mergeWithCache(fresh, initialCached[key]?.toDomain())
+                                if (!merged.reviewStatesLoaded) needsEnrichment["${key.first}:${key.second}"] = merged
+                                merged
+                            }
+                            if (mergedPrs.isNotEmpty()) {
+                                pullRequestDao.upsertAll(
+                                    mergedPrs.map { it.toEntity(workspaceId, initialCached[it.repositoryId to it.id]?.detailSyncedAt) }
+                                )
+                            }
+                            pageIndex++
+                            cursor = pageResult.nextCursor
+                            if (!pageResult.hasNext) {
+                                exhausted = true
+                                break
+                            }
+                        }
+                        syncStateDao.upsert(
+                            QueueSyncStateEntity(workspaceId, "AUTHORED", cursor, exhausted, clock.nowMillis(), null)
+                        )
+
+                        // Enrich authored PRs lacking review states without blocking initial list cache write.
+                        val toEnrich = needsEnrichment.values.toList()
+                        if (toEnrich.isNotEmpty()) {
+                            try {
+                                val enriched = provider.enrichReviewStates(toEnrich)
+                                val existingAfter = pullRequestDao.getForWorkspace(workspaceId).associateBy { it.repoId to it.prId }
+                                val rows = enriched.map { pr ->
+                                    pr.copy(reviewStatesLoaded = true).toEntity(
+                                        workspaceId,
+                                        existingAfter[pr.repositoryId to pr.id]?.detailSyncedAt,
+                                    )
+                                }
+                                if (rows.isNotEmpty()) pullRequestDao.upsertAll(rows)
+                            } catch (c: CancellationException) {
+                                throw c
+                            } catch (_: Exception) {
+                                // Non-fatal: queue still displays cached/base review state.
+                            }
+                        }
+                        QueueSliceResult(syncedKeys = sliceKeys, exhausted = exhausted)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (e: Throwable) {
+                        val msg = Redactor.redact(e.message ?: "Failed to sync authored PRs")
+                        syncStateDao.upsert(QueueSyncStateEntity(workspaceId, "AUTHORED", null, false, clock.nowMillis(), msg))
+                        QueueSliceResult(errorKey = "authored", errorMessage = msg, failure = e, syncedKeys = sliceKeys)
+                    }
+                }
+
+                // All open PRs queue (visible repositories, not only authored/assigned). Lighter payload sets
+                // reviewStatesLoaded=false so PrSummaryMerger never overwrites enriched review states.
+                val allOpenAsync = async {
+                    val sliceKeys = LinkedHashSet<Pair<String, String>>()
+                    try {
+                        var cursor: String? = null
+                        var pageIndex = 0
+                        var exhausted = false
+                        while (pageIndex < maxAllOpenPages) {
+                            val pageResult = provider.listAllOpenPullRequests(cursor, pageSize = 50)
+                            val currentCached = pullRequestDao.getForWorkspace(workspaceId).associateBy { it.repoId to it.prId }
+                            val merged = pageResult.items.filter { it.state == PrState.OPEN }.map { fresh ->
+                                val key = fresh.repositoryId to fresh.id
+                                sliceKeys.add(key)
+                                PrSummaryMerger.mergeWithCache(
+                                    fresh.copy(reviewStatesLoaded = false),
+                                    currentCached[key]?.toDomain(),
+                                ).toEntity(workspaceId, currentCached[key]?.detailSyncedAt)
+                            }
+                            if (merged.isNotEmpty()) pullRequestDao.upsertAll(merged)
+                            pageIndex++
+                            cursor = pageResult.nextCursor
+                            if (!pageResult.hasNext) {
+                                exhausted = true
+                                break
+                            }
+                        }
+                        syncStateDao.upsert(
+                            QueueSyncStateEntity(workspaceId, "ALL_OPEN", cursor, exhausted, clock.nowMillis(), null)
+                        )
+                        QueueSliceResult(syncedKeys = sliceKeys, exhausted = exhausted)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (e: Throwable) {
+                        val msg = Redactor.redact(e.message ?: "Failed to sync all open PRs")
+                        syncStateDao.upsert(QueueSyncStateEntity(workspaceId, "ALL_OPEN", null, false, clock.nowMillis(), msg))
+                        QueueSliceResult(errorKey = "allOpen", errorMessage = msg, failure = e, syncedKeys = sliceKeys)
+                    }
+                }
+
+                Triple(assignedAsync.await(), authoredAsync.await(), allOpenAsync.await())
             }
 
-            // All open PRs queue (visible repositories, not only authored/assigned). Lighter payload sets
-            // reviewStatesLoaded=false so PrSummaryMerger never overwrites enriched review states.
-            var allOpenFullySynced = false
-            try {
-                var cursor: String? = null
-                var pageIndex = 0
-                var exhausted = false
-                while (pageIndex < maxAllOpenPages) {
-                    val pageResult = provider.listAllOpenPullRequests(cursor, pageSize = 50)
-                    val currentCached = pullRequestDao.getForWorkspace(workspaceId).associateBy { it.repoId to it.prId }
-                    val merged = pageResult.items.filter { it.state == PrState.OPEN }.map { fresh ->
-                        val key = fresh.repositoryId to fresh.id
-                        syncedCompositeIds.add(key)
-                        PrSummaryMerger.mergeWithCache(
-                            fresh.copy(reviewStatesLoaded = false),
-                            currentCached[key]?.toDomain(),
-                        ).toEntity(workspaceId, currentCached[key]?.detailSyncedAt)
-                    }
-                    if (merged.isNotEmpty()) pullRequestDao.upsertAll(merged)
-                    pageIndex++
-                    cursor = pageResult.nextCursor
-                    if (!pageResult.hasNext) {
-                        exhausted = true
-                        break
-                    }
+            val (assignedSlice, authoredSlice, allOpenSlice) = slices
+            val queueErrors = LinkedHashMap<String, String>()
+            val queueFailures = mutableListOf<Throwable>()
+            val syncedCompositeIds = LinkedHashSet<Pair<String, String>>()
+            for (slice in listOf(assignedSlice, authoredSlice, allOpenSlice)) {
+                syncedCompositeIds.addAll(slice.syncedKeys)
+                if (slice.errorKey != null && slice.errorMessage != null) {
+                    queueErrors[slice.errorKey] = slice.errorMessage
+                    slice.failure?.let { queueFailures.add(it) }
                 }
-                allOpenFullySynced = exhausted
-                syncStateDao.upsert(
-                    QueueSyncStateEntity(workspaceId, "ALL_OPEN", cursor, exhausted, clock.nowMillis(), null)
-                )
-            } catch (c: CancellationException) {
-                throw c
-            } catch (e: Throwable) {
-                val msg = Redactor.redact(e.message ?: "Failed to sync all open PRs")
-                queueErrors["allOpen"] = msg
-                queueFailures.add(e)
-                syncStateDao.upsert(QueueSyncStateEntity(workspaceId, "ALL_OPEN", null, false, clock.nowMillis(), msg))
             }
+            val allOpenFullySynced = allOpenSlice.exhausted
 
             // Prune stale open rows ONLY when every queue completed and ALL_OPEN reached the end of all repos.
             // Otherwise a partial page window or later Home/background refresh would delete ALL_OPEN PRs loaded from other pages.
@@ -252,7 +290,7 @@ class PrRepository @Inject constructor(
                 }
             }
 
-            // Repository metadata cache (non-fatal).
+            // Repository metadata cache (non-fatal; served from provider repo-page cache when fresh).
             try {
                 val repos = provider.listRepositories(1, 50)
                 repositoryDao.upsertAll(repos.items.map { it.toEntity(workspaceId, clock.nowMillis()) })
@@ -276,6 +314,10 @@ class PrRepository @Inject constructor(
                 errorSummary,
                 lastSuccessfulSyncAt = if (queueErrors.isEmpty()) clock.nowMillis() else null,
             )
+            android.util.Log.i(
+                "PrWorkspaceSync",
+                "Synced $workspaceId (${ws.provider}) in ${clock.nowMillis() - startedAt}ms: health=$health prs=${syncedCompositeIds.size} errors=${queueErrors.keys}",
+            )
             return WorkspaceSyncReport(workspaceId, health, queueErrors, syncedCompositeIds.size)
         } catch (c: CancellationException) {
             throw c
@@ -298,7 +340,9 @@ class PrRepository @Inject constructor(
         workspaces.map { ws ->
             async {
                 sem.withPermit {
-                    syncWorkspace(ws.id)
+                    // Home initial pass bounds Assigned repo scanning to one cursor step; remaining pages
+                    // stay available via Load more and the Workspace screen.
+                    syncWorkspace(ws.id, maxAssignedPages = 1)
                 }
             }
         }.awaitAll()

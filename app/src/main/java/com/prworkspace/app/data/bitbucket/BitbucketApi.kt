@@ -12,14 +12,23 @@ import retrofit2.http.Query
 import retrofit2.http.Streaming
 import retrofit2.http.Url
 
-const val BB_PR_FIELDS =
-    "values.id,values.title,values.description,values.summary.raw,values.state,values.draft,values.close_source_branch," +
-        "values.author.uuid,values.author.display_name,values.author.account_id,values.author.links.avatar.href," +
-        "values.reviewers.uuid,values.participants.user.uuid,values.participants.state,values.participants.role,values.participants.approved," +
-        "values.assignees.uuid,values.source.branch.name,values.source.commit.hash," +
+/**
+ * Lightweight list payload for queues that do not need Bitbucket's expensive `participants` expansion
+ * (participants/reviewers are excluded from /pullrequests collections by default for performance reasons)
+ * nor full PR descriptions (`description`/`summary.raw`). Descriptions and review summaries are merged from
+ * cache via PrSummaryMerger or loaded by the detail endpoint.
+ */
+const val BB_PR_LIST_FIELDS =
+    "values.id,values.title,values.state,values.draft," +
+        "values.author.uuid,values.author.display_name,values.author.nickname,values.author.account_id,values.author.links.avatar.href," +
+        "values.reviewers.uuid,values.source.branch.name,values.source.commit.hash," +
         "values.destination.branch.name,values.destination.commit.hash,values.destination.branch.merge_strategies," +
         "values.destination.repository.full_name,values.destination.repository.uuid," +
         "values.links.html.href,values.created_on,values.updated_on,values.comment_count,next,page,pagelen,size"
+
+/** Authored queue keeps `participants` so requested-changes / approvals power the Needs attention section. */
+const val BB_PR_AUTHORED_FIELDS = BB_PR_LIST_FIELDS +
+    ",values.participants.user.uuid,values.participants.state,values.participants.approved"
 
 const val BB_COMMENT_FIELDS =
     "values.id,values.content.raw,values.user.uuid,values.user.display_name,values.user.links.avatar.href," +
@@ -44,6 +53,7 @@ interface BitbucketApi {
         @Path("workspace") workspace: String,
         @Query("pagelen") pagelen: Int = 50,
         @Query("page") page: Int = 1,
+        @Query("sort") sort: String? = "-updated_on",
         @Query("fields") fields: String = BB_REPO_FIELDS,
     ): Response<BbPaginated<BbRepo>>
 
@@ -56,7 +66,8 @@ interface BitbucketApi {
         @Path("selectedUser") selectedUser: String,
         @Query("state") state: String = "OPEN",
         @Query("pagelen") pagelen: Int = 50,
-        @Query("fields") fields: String = BB_PR_FIELDS,
+        @Query("sort") sort: String? = "-updated_on",
+        @Query("fields") fields: String = BB_PR_AUTHORED_FIELDS,
     ): Response<BbPaginated<BbPr>>
 
     @GET("repositories/{workspace}/{repoSlug}/pullrequests")
@@ -67,7 +78,8 @@ interface BitbucketApi {
         @Query("pagelen") pagelen: Int = 50,
         @Query("page") page: Int = 1,
         @Query("q") q: String? = null,
-        @Query("fields") fields: String = BB_PR_FIELDS,
+        @Query("sort") sort: String? = "-updated_on",
+        @Query("fields") fields: String = BB_PR_LIST_FIELDS,
     ): Response<BbPaginated<BbPr>>
 
     @GET

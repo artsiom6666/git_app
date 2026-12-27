@@ -4,6 +4,7 @@ import com.prworkspace.app.core.common.Clock
 import com.prworkspace.app.core.common.ProviderException
 import com.prworkspace.app.core.common.Redactor
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -52,6 +53,13 @@ class SafeAuthInterceptor(
     private val allowHttpForTests: Boolean = false,
     private val allowBasicBase64Token: Boolean = false,
 ) : Interceptor {
+    // Sessions own one interceptor instance and are evicted on token/email/scope changes via
+    // ProviderSessionManager.invalidate, so caching the resolved header here is safe and avoids
+    // Room + Android Keystore decryption on every single HTTP request during fan-out syncs.
+    @Volatile
+    private var cachedAuthorizationHeader: String? = null
+    private val headerMutex = kotlinx.coroutines.sync.Mutex()
+
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()
         val host = original.url.host.lowercase()
@@ -61,14 +69,30 @@ class SafeAuthInterceptor(
         var builder = original.newBuilder()
         if (schemeOk && hostAllowed) {
             for ((k, v) in extraHeaders) builder = builder.header(k, v)
-            val token = kotlinx.coroutines.runBlocking { tokenProvider() }
-            if (!token.isNullOrBlank()) {
-                val headerValue = if (allowBasicBase64Token) token else "$authPrefix $token"
+            val headerValue = cachedAuthorizationHeader ?: resolveAndCacheHeader()
+            if (!headerValue.isNullOrBlank()) {
                 builder = builder.header("Authorization", headerValue)
-                Redactor.registerSecret(token)
             }
         }
         return chain.proceed(builder.build())
+    }
+
+    private fun resolveAndCacheHeader(): String? = kotlinx.coroutines.runBlocking {
+        // Coroutine Mutex (not a thread monitor) stays sound even when tokenProvider suspends and the
+        // surrounding thread hosts a coroutine event loop.
+        headerMutex.withLock {
+            cachedAuthorizationHeader ?: run {
+                val token = tokenProvider()
+                if (!token.isNullOrBlank()) {
+                    Redactor.registerSecret(token)
+                    val headerValue = if (allowBasicBase64Token) token else "$authPrefix $token"
+                    cachedAuthorizationHeader = headerValue
+                    headerValue
+                } else {
+                    null
+                }
+            }
+        }
     }
 }
 
@@ -225,6 +249,8 @@ suspend fun <T> streamProviderBody(
 }
 
 fun createBaseOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
+    // Default maxRequestsPerHost is 5, which silently throttles repository fan-out below coroutine limits.
+    .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 16 })
     .connectTimeout(15, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
     .writeTimeout(30, TimeUnit.SECONDS)

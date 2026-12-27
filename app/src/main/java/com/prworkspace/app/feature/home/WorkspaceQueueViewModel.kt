@@ -88,7 +88,18 @@ class WorkspaceQueueViewModel @Inject constructor(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), WorkspaceQueueUiState(nowMillis = clock.nowMillis()))
 
     init {
-        refresh()
+        viewModelScope.launch {
+            val ws = workspaceRepository.getById(workspaceId)
+            val lastSync = ws?.lastSuccessfulSyncAt
+            val recentlySynced = ws != null && lastSync != null &&
+                (clock.nowMillis() - lastSync) in 0 until INITIAL_REFRESH_FRESH_WINDOW_MS
+            val syncAlreadyInFlight = ws?.health == com.prworkspace.app.core.model.WorkspaceHealth.SYNCING
+            // Cached Room flows already emit immediately; avoid kicking off a second heavy repo scan
+            // when Home just synced this workspace or is currently syncing it.
+            if (!recentlySynced && !syncAlreadyInFlight) {
+                performRefresh()
+            }
+        }
         // Resume persisted async merges if app was recreated while a merge task was polling.
         viewModelScope.launch {
             actionUseCases.resumePendingMerges(workspaceId)
@@ -97,15 +108,23 @@ class WorkspaceQueueViewModel @Inject constructor(
 
     fun refresh() {
         viewModelScope.launch {
-            extras.value = extras.value.copy(isRefreshing = true)
-            // Workspace screen syncs up to 3 repository pages (300 GitHub / 150 Bitbucket repos) for All open PRs;
-            // Room Flow emits results progressively as each page is cached.
-            val report = prRepository.syncWorkspace(workspaceId, maxAllOpenPages = 3)
-            extras.value = extras.value.copy(
-                isRefreshing = false,
-                banner = if (report.queueErrors.isNotEmpty()) report.queueErrors.values.joinToString("\n") else null,
-            )
+            performRefresh()
         }
+    }
+
+    private suspend fun performRefresh() {
+        extras.value = extras.value.copy(isRefreshing = true)
+        // Workspace screen syncs up to 2 Assigned pages (~128 active repos) and 3 All-open repo pages
+        // (150 Bitbucket repos / 300 GitHub repos); Room Flow emits results progressively as pages cache.
+        val report = prRepository.syncWorkspace(workspaceId, maxPagesPerQueue = 2, maxAllOpenPages = 3)
+        extras.value = extras.value.copy(
+            isRefreshing = false,
+            banner = if (report.queueErrors.isNotEmpty()) report.queueErrors.values.joinToString("\n") else null,
+        )
+    }
+
+    companion object {
+        internal const val INITIAL_REFRESH_FRESH_WINDOW_MS = 45_000L
     }
 
     fun setRepositoryFilter(filter: String?) {

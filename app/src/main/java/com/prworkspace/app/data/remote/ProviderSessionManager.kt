@@ -61,20 +61,41 @@ class ProviderSessionManager @Inject constructor(
             .build()
     }
 
-    private val sessions = ConcurrentHashMap<String, Pair<Workspace, GitHostingProvider>>()
+    /**
+     * Only fields that affect endpoint selection or authentication. Transient row updates such as
+     * `health`/`lastError`/`lastSuccessfulSyncAt` during a sync must not evict and rebuild the session.
+     */
+    private data class SessionIdentity(
+        val provider: ProviderType,
+        val authKind: AuthKind,
+        val ownerOrWorkspace: String,
+        val accountId: String,
+        val bitbucketEmail: String?,
+    )
+
+    private fun identityOf(ws: Workspace) = SessionIdentity(
+        provider = ws.provider,
+        authKind = ws.authKind,
+        ownerOrWorkspace = ws.providerOwnerOrWorkspace,
+        accountId = ws.accountId,
+        bitbucketEmail = ws.bitbucketEmail,
+    )
+
+    private val sessions = ConcurrentHashMap<String, Pair<SessionIdentity, GitHostingProvider>>()
     private val mutex = Mutex()
 
     suspend fun providerFor(workspaceId: String): GitHostingProvider {
         val wsEntity = workspaceDao.getById(workspaceId)
             ?: throw IllegalArgumentException("Workspace no longer exists.")
         val ws = wsEntity.toDomain()
+        val identity = identityOf(ws)
         synchronized(sessions) {
-            sessions[workspaceId]?.let { (cachedWs, provider) ->
-                if (cachedWs == ws) return provider
+            sessions[workspaceId]?.let { (cachedIdentity, provider) ->
+                if (cachedIdentity == identity) return provider
             }
         }
         val provider = createForWorkspace(ws, tokenProvider = { tokenVault.getTokenOnce(workspaceId) })
-        synchronized(sessions) { sessions[workspaceId] = ws to provider }
+        synchronized(sessions) { sessions[workspaceId] = identity to provider }
         return provider
     }
 
