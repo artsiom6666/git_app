@@ -201,45 +201,13 @@ class GitHubProvider(
         return listAuthoredViaRest(cursor, pageSize)
     }
 
+    /**
+     * Open PRs across all repositories authorized for this token.
+     * Uses REST `/user/repos` (the same source as the Create PR repo picker) instead of GraphQL `viewer.repositories`,
+     * which does not reliably include fine-grained PAT selected repositories or org repos.
+     */
     override suspend fun listAllOpenPullRequests(cursor: String?, pageSize: Int): PageResult<PullRequestSummary> {
-        if (cursor == "DONE") return PageResult(emptyList(), hasNext = false, nextCursor = "DONE")
-        if (useGraphQl) {
-            try {
-                val after = cursor?.takeIf { it.isNotBlank() }?.removePrefix("GQL:")?.takeIf { it.isNotBlank() }
-                val vars = mutableMapOf<String, Any?>("firstRepos" to 25, "prFirst" to 30)
-                if (after != null) vars["afterRepos"] = after
-                val envelope = graphqlCall(WORKSPACE_OPEN_PRS_QUERY, vars, isMutation = false)
-                val repositories = envelope.objAt("data")?.objAt("viewer")?.objAt("repositories")
-                    ?: throw ProviderException.ValidationException("GraphQL viewer.repositories returned no data.")
-                val merged = LinkedHashMap<String, PullRequestSummary>()
-                for (repoNodeEl in repositories.arrAt("nodes").orEmpty()) {
-                    val repoNode = repoNodeEl.asObj() ?: continue
-                    if (repoNode.get("isArchived")?.bool(false) == true) continue
-                    val repoFull = repoNode.strAt("nameWithOwner").orEmpty()
-                    if (repoFull.isBlank()) continue
-                    for (el in repoNode.objAt("pullRequests")?.arrAt("nodes").orEmpty()) {
-                        val node = el.asObj() ?: continue
-                        val number = node["number"]?.long(0L) ?: 0L
-                        if (number <= 0L) continue
-                        val summary = mapGraphQlPrNode(node, repoFull, number).copy(reviewStatesLoaded = false)
-                        if (summary.state == PrState.OPEN) merged["${summary.repositoryId}:${summary.id}"] = summary
-                    }
-                }
-                val pageInfo = repositories.objAt("pageInfo")
-                val endCursor = pageInfo?.strAt("endCursor")
-                val hasNext = pageInfo?.get("hasNextPage")?.bool(false) == true && !endCursor.isNullOrBlank()
-                val items = merged.values.sortedWith(compareByDescending<PullRequestSummary> { it.updatedAt }.thenByDescending { it.number })
-                return PageResult(
-                    items = items,
-                    hasNext = hasNext,
-                    nextCursor = if (hasNext && endCursor != null) "GQL:$endCursor" else "DONE",
-                )
-            } catch (c: CancellationException) {
-                throw c
-            } catch (e: ProviderException) {
-                if (!shouldFallbackFromGraphQl(e)) throw e
-            }
-        }
+        if (cursor == "DONE") return PageResult(emptyList(), hasNext = false, nextCursor = null)
         return listAllOpenViaRepoScanRest(cursor, pageSize)
     }
 
@@ -280,7 +248,7 @@ class GitHubProvider(
                             val ownerLogin = repoDto.owner?.login?.ifBlank { null } ?: fullName.substringBefore('/')
                             try {
                                 executeProviderCall(providerHint = "github", maxAttempts = 2) {
-                                    api.listRepoPulls(ownerLogin, repoDto.name, state = "open", perPage = 50, page = 1)
+                                    api.listRepoPulls(ownerLogin, repoDto.name, state = "open", perPage = 100, page = 1)
                                 }.map { dto -> mapGhPull(dto, fullName, emptyList(), null, reviewStatesLoaded = false) }
                             } catch (c: CancellationException) {
                                 throw c
@@ -1212,29 +1180,6 @@ class GitHubProvider(
                     reviewRequests(first: 30) { nodes { requestedReviewer { ... on User { databaseId } } } }
                     reviews(last: 100, states: [CHANGES_REQUESTED, APPROVED, DISMISSED]) {
                       nodes { id state submittedAt body author { login ... on User { databaseId } } }
-                    }
-                  }
-                }
-              }
-            }
-        """.trimIndent()
-
-        val WORKSPACE_OPEN_PRS_QUERY = """
-            query(${'$'}firstRepos: Int!, ${'$'}prFirst: Int!, ${'$'}afterRepos: String) {
-              viewer {
-                repositories(first: ${'$'}firstRepos, after: ${'$'}afterRepos, affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER], orderBy: {field: PUSHED_AT, direction: DESC}) {
-                  pageInfo { hasNextPage endCursor }
-                  nodes {
-                    nameWithOwner isArchived
-                    pullRequests(states: OPEN, first: ${'$'}prFirst, orderBy: {field: UPDATED_AT, direction: DESC}) {
-                      nodes {
-                        number title body isDraft state createdAt updatedAt url
-                        headRefName baseRefName headRefOid baseRefOid
-                        author { login ... on User { databaseId avatarUrl } ... on Bot { avatarUrl } }
-                        repository { nameWithOwner url }
-                        assignees(first: 30) { nodes { ... on User { databaseId } } }
-                        reviewRequests(first: 30) { nodes { requestedReviewer { ... on User { databaseId } } } }
-                      }
                     }
                   }
                 }
