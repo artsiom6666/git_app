@@ -121,6 +121,10 @@ class BitbucketProvider(
     @Volatile
     private var reviewerQFilterSupported: Boolean = true
 
+    /** Memoizes whether `draft = false` BBQL filtering is accepted; client-side !draft guard always applies. */
+    @Volatile
+    private var draftQFilterSupported: Boolean = true
+
     /** Single limiter shared across repo fan-outs so parallel queue syncs never oversubscribe Bitbucket. */
     private val fanOutSemaphore = Semaphore(8)
 
@@ -173,19 +177,44 @@ class BitbucketProvider(
             }
             executeProviderCall(providerHint = "bitbucket") { api.nextPrPage(cursor) }
         } else {
-            executeProviderCall(providerHint = "bitbucket") {
-                api.listAuthoredByUser(
-                    workspace = wsScope,
-                    selectedUser = accountId,
-                    state = "OPEN",
-                    pagelen = pageSize.coerceIn(1, 50),
-                    sort = "-updated_on",
-                    fields = BB_PR_AUTHORED_FIELDS,
-                )
+            fetchAuthoredFirstPage(pageSize)
+        }
+        // Client-side guard even when server-side draft q filter had to fall back.
+        val prs = res.values.filter { !it.draft }.map { mapBbPr(it) }
+        return PageResult(prs, hasNext = !res.next.isNullOrBlank(), nextCursor = res.next, totalCount = res.size)
+    }
+
+    private suspend fun fetchAuthoredFirstPage(pageSize: Int): BbPaginated<BbPr> {
+        val qParam = if (draftQFilterSupported) BBQL_NON_DRAFT_Q else null
+        if (qParam != null) {
+            try {
+                return executeProviderCall(providerHint = "bitbucket", maxAttempts = 2) {
+                    api.listAuthoredByUser(
+                        workspace = wsScope,
+                        selectedUser = accountId,
+                        state = "OPEN",
+                        pagelen = pageSize.coerceIn(1, 50),
+                        sort = "-updated_on",
+                        q = qParam,
+                        fields = BB_PR_AUTHORED_FIELDS,
+                    )
+                }
+            } catch (e: ProviderException.ValidationException) {
+                if (e.httpCode != 400) throw e
+                draftQFilterSupported = false
             }
         }
-        val prs = res.values.map { mapBbPr(it) }
-        return PageResult(prs, hasNext = !res.next.isNullOrBlank(), nextCursor = res.next, totalCount = res.size)
+        return executeProviderCall(providerHint = "bitbucket") {
+            api.listAuthoredByUser(
+                workspace = wsScope,
+                selectedUser = accountId,
+                state = "OPEN",
+                pagelen = pageSize.coerceIn(1, 50),
+                sort = "-updated_on",
+                q = null,
+                fields = BB_PR_AUTHORED_FIELDS,
+            )
+        }
     }
 
     /**
@@ -270,8 +299,9 @@ class BitbucketProvider(
     }
 
     private suspend fun fetchRepoAssignedPrs(ws: String, slug: String): List<PullRequestSummary> {
-        if (reviewerQFilterSupported) {
-            val qFilter = "reviewers.uuid=\"$accountId\""
+        val reviewerQ = "reviewers.uuid=\"$accountId\""
+        // Step 1: reviewer + non-draft BBQL filter (avoids downloading draft PR pages entirely).
+        if (reviewerQFilterSupported && draftQFilterSupported) {
             try {
                 val res = executeProviderCall(providerHint = "bitbucket", maxAttempts = 2) {
                     api.listRepoPulls(
@@ -279,12 +309,32 @@ class BitbucketProvider(
                         states = listOf("OPEN"),
                         pagelen = 50,
                         page = 1,
-                        q = qFilter,
+                        q = "$reviewerQ AND $BBQL_NON_DRAFT_Q",
                         sort = "-updated_on",
                         fields = BB_PR_LIST_FIELDS,
                     )
                 }
-                return res.values.map { mapBbPr(it).copy(reviewStatesLoaded = false) }
+                return res.values.mapNonDraftBbPrs()
+            } catch (e: ProviderException.ValidationException) {
+                if (e.httpCode != 400) throw e
+                draftQFilterSupported = false
+            }
+        }
+        // Step 2: reviewer BBQL filter only.
+        if (reviewerQFilterSupported) {
+            try {
+                val res = executeProviderCall(providerHint = "bitbucket", maxAttempts = 2) {
+                    api.listRepoPulls(
+                        ws, slug,
+                        states = listOf("OPEN"),
+                        pagelen = 50,
+                        page = 1,
+                        q = reviewerQ,
+                        sort = "-updated_on",
+                        fields = BB_PR_LIST_FIELDS,
+                    )
+                }
+                return res.values.mapNonDraftBbPrs()
             } catch (e: ProviderException.ValidationException) {
                 if (e.httpCode != 400) throw e
                 // Reviewer BBQL filter rejected (400): remember for this session so remaining repos and later
@@ -292,6 +342,7 @@ class BitbucketProvider(
                 reviewerQFilterSupported = false
             }
         }
+        // Step 3: unfiltered open PRs, filtered locally (both reviewer and non-draft).
         val res = executeProviderCall(providerHint = "bitbucket") {
             api.listRepoPulls(
                 ws, slug,
@@ -303,7 +354,42 @@ class BitbucketProvider(
                 fields = BB_PR_LIST_FIELDS,
             )
         }
-        return res.values.map { mapBbPr(it).copy(reviewStatesLoaded = false) }
+        return res.values.mapNonDraftBbPrs()
+    }
+
+    private fun List<BbPr>.mapNonDraftBbPrs(): List<PullRequestSummary> =
+        filter { !it.draft }.map { mapBbPr(it).copy(reviewStatesLoaded = false) }
+
+    private suspend fun fetchRepoOpenPrPage(ws: String, slug: String, prPage: Int): BbPaginated<BbPr> {
+        if (draftQFilterSupported) {
+            try {
+                return executeProviderCall(providerHint = "bitbucket", maxAttempts = 2) {
+                    api.listRepoPulls(
+                        ws, slug,
+                        states = listOf("OPEN"),
+                        pagelen = 50,
+                        page = prPage,
+                        q = BBQL_NON_DRAFT_Q,
+                        sort = "-updated_on",
+                        fields = BB_PR_LIST_FIELDS,
+                    )
+                }
+            } catch (e: ProviderException.ValidationException) {
+                if (e.httpCode != 400) throw e
+                draftQFilterSupported = false
+            }
+        }
+        return executeProviderCall(providerHint = "bitbucket", maxAttempts = 2) {
+            api.listRepoPulls(
+                ws, slug,
+                states = listOf("OPEN"),
+                pagelen = 50,
+                page = prPage,
+                q = null,
+                sort = "-updated_on",
+                fields = BB_PR_LIST_FIELDS,
+            )
+        }
     }
 
     /**
@@ -335,18 +421,9 @@ class BitbucketProvider(
                         try {
                             var prPage = 1
                             while (prPage <= 20) {
-                                val res = executeProviderCall(providerHint = "bitbucket", maxAttempts = 2) {
-                                    api.listRepoPulls(
-                                        ws, slug,
-                                        states = listOf("OPEN"),
-                                        pagelen = 50,
-                                        page = prPage,
-                                        q = null,
-                                        sort = "-updated_on",
-                                        fields = BB_PR_LIST_FIELDS,
-                                    )
-                                }
+                                val res = fetchRepoOpenPrPage(ws, slug, prPage)
                                 for (dto in res.values) {
+                                    if (dto.draft) continue
                                     val pr = mapBbPr(dto).copy(reviewStatesLoaded = false)
                                     if (pr.state == PrState.OPEN) collected["${pr.repositoryId}:${pr.id}"] = pr
                                 }
@@ -1130,6 +1207,7 @@ class BitbucketProvider(
     }
 
     companion object {
+        internal const val BBQL_NON_DRAFT_Q = "draft = false"
         internal const val REPO_PAGE_SIZE = 50
         internal const val REPO_CACHE_TTL_MS = 60_000L
         internal const val ASSIGNED_BATCH_REPOS = 16

@@ -169,13 +169,15 @@ class ProviderContractTest {
         MockWebServer().use { server ->
             val (provider, _) = bbSetup(server)
             server.enqueue(MockResponse().setBody("""{"values":[{"full_name":"acme/r1","name":"r1","mainbranch":{"name":"main"}}],"page":1}"""))
-            // First query with q fails 400 -> triggers local-filter fallback query
+            // Two-stage 400 fallback: combined reviewer+draft q rejected -> reviewer-only q rejected -> unfiltered local filter.
+            server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"Invalid BBQL"}}"""))
             server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"Invalid BBQL"}}"""))
             server.enqueue(
                 MockResponse().setBody(
                     """{"values":[
                         {"id":1,"title":"For me","state":"OPEN","author":{"uuid":"{other}"},"reviewers":[{"uuid":"{acc-uuid-1}"}],"participants":[],"source":{"branch":{"name":"a"}},"destination":{"branch":{"name":"main"},"repository":{"full_name":"acme/r1"}},"links":{"html":{"href":"https://bitbucket.org/acme/r1/pull-requests/1"}},"updated_on":"2026-12-26T09:00:00Z"},
-                        {"id":2,"title":"Not mine","state":"OPEN","author":{"uuid":"{other}"},"reviewers":[{"uuid":"{someone}"}],"participants":[],"source":{"branch":{"name":"b"}},"destination":{"branch":{"name":"main"},"repository":{"full_name":"acme/r1"}},"links":{"html":{"href":"https://bitbucket.org/acme/r1/pull-requests/2"}},"updated_on":"2026-12-26T09:01:00Z"}
+                        {"id":2,"title":"Not mine","state":"OPEN","author":{"uuid":"{other}"},"reviewers":[{"uuid":"{someone}"}],"participants":[],"source":{"branch":{"name":"b"}},"destination":{"branch":{"name":"main"},"repository":{"full_name":"acme/r1"}},"links":{"html":{"href":"https://bitbucket.org/acme/r1/pull-requests/2"}},"updated_on":"2026-12-26T09:01:00Z"},
+                        {"id":3,"title":"Draft for me","state":"OPEN","draft":true,"author":{"uuid":"{other}"},"reviewers":[{"uuid":"{acc-uuid-1}"}],"participants":[],"source":{"branch":{"name":"d"}},"destination":{"branch":{"name":"main"},"repository":{"full_name":"acme/r1"}},"links":{"html":{"href":"https://bitbucket.org/acme/r1/pull-requests/3"}},"updated_on":"2026-12-26T09:02:00Z"}
                     ]}"""
                 )
             )
@@ -183,6 +185,7 @@ class ProviderContractTest {
             val page = provider.listAssignedPullRequests(null, 50)
             assertEquals(1, page.items.size)
             assertEquals(1L, page.items.first().number)
+            assertFalse(page.items.first().isDraft)
             val firstReq = server.takeRequest()
             assertTrue(firstReq.path!!.startsWith("/2.0/repositories/acme"))
 
@@ -190,7 +193,9 @@ class ProviderContractTest {
             assertTrue(secondReq.path!!.startsWith("/2.0/repositories/acme/r1/pullrequests"))
             assertTrue("Expected reviewer filter query in first request: ${secondReq.path}", secondReq.requestUrl!!.queryParameter("q")?.contains("reviewers.uuid") == true)
             val thirdReq = server.takeRequest()
-            assertNull("Fallback request must not repeat rejected q param", thirdReq.requestUrl!!.queryParameter("q"))
+            assertEquals("reviewers.uuid=\"{acc-uuid-1}\"", thirdReq.requestUrl!!.queryParameter("q"))
+            val fourthReq = server.takeRequest()
+            assertNull("Final fallback request must not repeat rejected q param", fourthReq.requestUrl!!.queryParameter("q"))
         }
     }
 
@@ -427,7 +432,10 @@ class ProviderContractTest {
             repeat(server.requestCount - 1) {
                 val req = server.takeRequest()
                 seenPaths.add(req.path.orEmpty())
-                assertNull("No reviewer filter q expected: ${req.path}", req.requestUrl!!.queryParameter("q"))
+                assertTrue(
+                    "No reviewer filter q expected: ${req.path}",
+                    req.requestUrl!!.queryParameter("q")?.contains("reviewers") != true,
+                )
                 assertEquals("50", req.requestUrl!!.queryParameter("pagelen"))
             }
             assertTrue(seenPaths.any { it.startsWith("/2.0/repositories/acme/r1/pullrequests") })

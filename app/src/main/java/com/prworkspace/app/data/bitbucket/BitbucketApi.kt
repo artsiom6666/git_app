@@ -67,6 +67,7 @@ interface BitbucketApi {
         @Query("state") state: String = "OPEN",
         @Query("pagelen") pagelen: Int = 50,
         @Query("sort") sort: String? = "-updated_on",
+        @Query("q") q: String? = null,
         @Query("fields") fields: String = BB_PR_AUTHORED_FIELDS,
     ): Response<BbPaginated<BbPr>>
 

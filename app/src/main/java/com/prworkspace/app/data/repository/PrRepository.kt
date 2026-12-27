@@ -116,6 +116,18 @@ class PrRepository @Inject constructor(
         )
         if (!ws.enabled) return WorkspaceSyncReport(workspaceId, ws.health, emptyMap(), 0)
 
+        // Bitbucket queues exclude draft PRs (a workspace can have >1000 open drafts). Purge any draft rows
+        // cached by earlier versions immediately so Room stops emitting and parsing them during sync.
+        if (ws.provider == ProviderType.BITBUCKET) {
+            try {
+                pullRequestDao.deleteDraftsForWorkspace(workspaceId)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Exception) {
+                // Non-fatal cache cleanup; fresh non-draft pages still merge below.
+            }
+        }
+
         val startedAt = clock.nowMillis()
         workspaceRepository.updateHealth(workspaceId, WorkspaceHealth.SYNCING, ws.lastError)
 
@@ -364,7 +376,8 @@ class PrRepository @Inject constructor(
                 else -> provider.listAuthoredPullRequests(cursor, 50)
             }
             val cached = pullRequestDao.getForWorkspace(workspaceId).associateBy { it.repoId to it.prId }
-            val entities = result.items.map { fresh ->
+            val sourceItems = if (ws.provider == ProviderType.BITBUCKET) result.items.filter { !it.isDraft } else result.items
+            val entities = sourceItems.map { fresh ->
                 val key = fresh.repositoryId to fresh.id
                 val merged = PrSummaryMerger.mergeWithCache(fresh, cached[key]?.toDomain())
                 merged.toEntity(workspaceId, cached[key]?.detailSyncedAt)
