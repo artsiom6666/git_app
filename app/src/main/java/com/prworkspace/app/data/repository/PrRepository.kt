@@ -204,6 +204,7 @@ class PrRepository @Inject constructor(
 
             // All open PRs queue (visible repositories, not only authored/assigned). Lighter payload sets
             // reviewStatesLoaded=false so PrSummaryMerger never overwrites enriched review states.
+            var allOpenFullySynced = false
             try {
                 var cursor: String? = null
                 var pageIndex = 0
@@ -227,6 +228,7 @@ class PrRepository @Inject constructor(
                         break
                     }
                 }
+                allOpenFullySynced = exhausted
                 syncStateDao.upsert(
                     QueueSyncStateEntity(workspaceId, "ALL_OPEN", cursor, exhausted, clock.nowMillis(), null)
                 )
@@ -239,8 +241,9 @@ class PrRepository @Inject constructor(
                 syncStateDao.upsert(QueueSyncStateEntity(workspaceId, "ALL_OPEN", null, false, clock.nowMillis(), msg))
             }
 
-            // Only prune stale open rows when ALL open queues completed cleanly (no partial deletion of valid cache).
-            if (queueErrors.isEmpty()) {
+            // Prune stale open rows ONLY when every queue completed and ALL_OPEN reached the end of all repos.
+            // Otherwise a partial page window or later Home/background refresh would delete ALL_OPEN PRs loaded from other pages.
+            if (queueErrors.isEmpty() && allOpenFullySynced) {
                 val existing = pullRequestDao.getForWorkspace(workspaceId)
                 for (row in existing) {
                     if (row.state == PrState.OPEN.name && (row.repoId to row.prId) !in syncedCompositeIds) {

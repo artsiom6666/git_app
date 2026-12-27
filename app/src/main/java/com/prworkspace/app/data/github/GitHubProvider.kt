@@ -203,87 +203,66 @@ class GitHubProvider(
 
     /**
      * Open PRs across all repositories authorized for this token.
-     * Uses REST `/user/repos` (the same source as the Create PR repo picker) instead of GraphQL `viewer.repositories`,
-     * which does not reliably include fine-grained PAT selected repositories or org repos.
+     * Uses REST `/user/repos` (same source as the Create PR repo picker) and paginates each repository's
+     * `/pulls?state=open` (per_page=100, up to 10 pages = 1000 PRs per repo per page) so large repos aren't cut off.
+     * One cursor step = one repository page (up to 100 repos), encoded as the next page number string.
      */
     override suspend fun listAllOpenPullRequests(cursor: String?, pageSize: Int): PageResult<PullRequestSummary> {
         if (cursor == "DONE") return PageResult(emptyList(), hasNext = false, nextCursor = null)
-        return listAllOpenViaRepoScanRest(cursor, pageSize)
-    }
+        val page = (cursor?.trim()?.toIntOrNull() ?: 1).coerceAtLeast(1)
+        val repos = executeProviderCall(providerHint = "github") {
+            api.listUserRepos(perPage = 100, page = page)
+        }
+        if (repos.isEmpty()) return PageResult(emptyList(), hasNext = false, nextCursor = null)
 
-    private suspend fun listAllOpenViaRepoScanRest(cursor: String?, pageSize: Int): PageResult<PullRequestSummary> {
-        val cleanCursor = cursor?.takeIf { it.isNotBlank() && it != "DONE" }?.removePrefix("REST:")
-        val parts = (cleanCursor ?: "1:0").split(':')
-        var repoPage = parts.getOrNull(0)?.toIntOrNull() ?: 1
-        var indexInPage = parts.getOrNull(1)?.toIntOrNull() ?: 0
+        val activeRepos = repos.filter { !it.archived }
+        val collected = java.util.concurrent.ConcurrentHashMap<String, PullRequestSummary>()
+        val failedRepos = java.util.concurrent.atomic.AtomicInteger(0)
+        val firstError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
 
-        val collected = LinkedHashMap<String, PullRequestSummary>()
-        var batchesScanned = 0
-        var moreReposExist = true
-
-        while (batchesScanned < 4 && (collected.size < pageSize || batchesScanned == 0)) {
-            val repos = executeProviderCall(providerHint = "github") {
-                api.listUserRepos(perPage = 50, page = repoPage)
-            }
-            if (indexInPage >= repos.size) {
-                if (repos.size >= 50) {
-                    repoPage += 1
-                    indexInPage = 0
-                    batchesScanned++
-                    continue
-                } else {
-                    moreReposExist = false
-                    break
-                }
-            }
-
-            val endExclusive = minOf(repos.size, indexInPage + 10)
-            val batchRepos = repos.subList(indexInPage, endExclusive).filter { !it.archived }
-            val batchPrs = coroutineScope {
-                val sem = Semaphore(4)
-                batchRepos.map { repoDto ->
-                    async {
-                        sem.withPermit {
-                            val fullName = repoDto.fullName
-                            val ownerLogin = repoDto.owner?.login?.ifBlank { null } ?: fullName.substringBefore('/')
-                            try {
-                                executeProviderCall(providerHint = "github", maxAttempts = 2) {
-                                    api.listRepoPulls(ownerLogin, repoDto.name, state = "open", perPage = 100, page = 1)
-                                }.map { dto -> mapGhPull(dto, fullName, emptyList(), null, reviewStatesLoaded = false) }
-                            } catch (c: CancellationException) {
-                                throw c
-                            } catch (_: Exception) {
-                                emptyList<PullRequestSummary>()
+        coroutineScope {
+            val sem = Semaphore(6)
+            activeRepos.map { repoDto ->
+                async {
+                    sem.withPermit {
+                        val fullName = repoDto.fullName
+                        val ownerLogin = repoDto.owner?.login?.ifBlank { null } ?: fullName.substringBefore('/')
+                        try {
+                            var prPage = 1
+                            while (prPage <= 10) {
+                                val prDtos = executeProviderCall(providerHint = "github", maxAttempts = 2) {
+                                    api.listRepoPulls(ownerLogin, repoDto.name, state = "open", perPage = 100, page = prPage)
+                                }
+                                for (dto in prDtos) {
+                                    val pr = mapGhPull(dto, fullName, emptyList(), null, reviewStatesLoaded = false)
+                                    if (pr.state == PrState.OPEN) {
+                                        collected["${pr.repositoryId}:${pr.id}"] = pr.copy(reviewStatesLoaded = false)
+                                    }
+                                }
+                                if (prDtos.size < 100) break
+                                prPage++
                             }
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (e: Throwable) {
+                            failedRepos.incrementAndGet()
+                            firstError.compareAndSet(null, e)
                         }
                     }
-                }.awaitAll().flatten()
-            }
-            for (pr in batchPrs) {
-                if (pr.state == PrState.OPEN) collected["${pr.repositoryId}:${pr.id}"] = pr.copy(reviewStatesLoaded = false)
-            }
-
-            batchesScanned++
-            if (endExclusive < repos.size) {
-                indexInPage = endExclusive
-                moreReposExist = true
-            } else if (repos.size >= 50) {
-                repoPage += 1
-                indexInPage = 0
-                moreReposExist = true
-            } else {
-                moreReposExist = false
-            }
-
-            if (collected.size >= pageSize) break
-            if (!moreReposExist) break
+                }
+            }.awaitAll()
         }
 
+        if (activeRepos.isNotEmpty() && failedRepos.get() == activeRepos.size) {
+            throw (firstError.get() ?: ProviderException.OfflineException("Failed to load open PRs from repositories"))
+        }
+
+        val hasNext = repos.size >= 100
         val items = collected.values.sortedWith(compareByDescending<PullRequestSummary> { it.updatedAt }.thenByDescending { it.number })
         return PageResult(
             items = items,
-            hasNext = moreReposExist,
-            nextCursor = if (moreReposExist) "REST:$repoPage:$indexInPage" else null,
+            hasNext = hasNext,
+            nextCursor = if (hasNext) (page + 1).toString() else null,
         )
     }
 
