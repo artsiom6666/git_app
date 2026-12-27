@@ -58,6 +58,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -111,9 +112,42 @@ class BitbucketProvider(
         return Triple(ws, slug, prKey.number)
     }
 
+    private data class CachedRepoPage(val fetchedAtMillis: Long, val response: BbPaginated<BbRepo>)
+
+    private val repoPageCache = java.util.concurrent.ConcurrentHashMap<Int, CachedRepoPage>()
+    private val repoCacheMutex = kotlinx.coroutines.sync.Mutex()
+
+    /** Memoizes whether `q=reviewers.uuid` BBQL filtering is accepted; flips to false on first HTTP 400. */
+    @Volatile
+    private var reviewerQFilterSupported: Boolean = true
+
+    /** Single limiter shared across repo fan-outs so parallel queue syncs never oversubscribe Bitbucket. */
+    private val fanOutSemaphore = Semaphore(8)
+
+    private suspend fun getCachedRepoPage(page: Int): BbPaginated<BbRepo> {
+        val safePage = page.coerceAtLeast(1)
+        repoPageCache[safePage]?.let { cached ->
+            if (clock.nowMillis() - cached.fetchedAtMillis < REPO_CACHE_TTL_MS) return cached.response
+        }
+        return repoCacheMutex.withLock {
+            repoPageCache[safePage]?.let { cached ->
+                if (clock.nowMillis() - cached.fetchedAtMillis < REPO_CACHE_TTL_MS) return@withLock cached.response
+            }
+            val fresh = executeProviderCall(providerHint = "bitbucket") {
+                api.listRepos(wsScope, pagelen = REPO_PAGE_SIZE, page = safePage, sort = "-updated_on")
+            }
+            repoPageCache[safePage] = CachedRepoPage(clock.nowMillis(), fresh)
+            fresh
+        }
+    }
+
     override suspend fun listRepositories(page: Int, perPage: Int): PageResult<Repository> {
-        val res = executeProviderCall(providerHint = "bitbucket") {
-            api.listRepos(wsScope, pagelen = perPage.coerceIn(1, 100), page = page.coerceAtLeast(1))
+        val res = if (perPage == REPO_PAGE_SIZE) {
+            getCachedRepoPage(page)
+        } else {
+            executeProviderCall(providerHint = "bitbucket") {
+                api.listRepos(wsScope, pagelen = perPage.coerceIn(1, 100), page = page.coerceAtLeast(1), sort = "-updated_on")
+            }
         }
         val mapped = res.values.map { r ->
             val fullName = r.fullName ?: "${wsScope}/${r.slug ?: r.name.orEmpty()}"
@@ -144,7 +178,9 @@ class BitbucketProvider(
                     workspace = wsScope,
                     selectedUser = accountId,
                     state = "OPEN",
-                    pagelen = pageSize.coerceIn(1, 100),
+                    pagelen = pageSize.coerceIn(1, 50),
+                    sort = "-updated_on",
+                    fields = BB_PR_AUTHORED_FIELDS,
                 )
             }
         }
@@ -154,28 +190,22 @@ class BitbucketProvider(
 
     /**
      * Bitbucket assigned PRs come from paginated repository PR queries with reviewer filters.
-     * Incrementally scans repository batches (bounded concurrency, 12 repos per internal batch) and
-     * falls back to client-side reviewer filtering if BBQL reviewer filter is rejected with 400.
+     * Repositories are listed once per 60s window (sorted by most recently updated) and scanned in bounded
+     * batches through the shared provider fan-out limiter. One cursor step advances at most
+     * [ASSIGNED_MAX_BATCHES_PER_CALL] batches and stops early once [pageSize] matches are found, so callers
+     * are not forced to walk the entire workspace to find the first page of assigned PRs.
      */
     override suspend fun listAssignedPullRequests(cursor: String?, pageSize: Int): PageResult<PullRequestSummary> {
         val parts = (cursor ?: "1:0").split(':')
-        var repoPage = parts.getOrNull(0)?.toIntOrNull() ?: 1
-        var indexInPage = parts.getOrNull(1)?.toIntOrNull() ?: 0
+        var repoPage = parts.getOrNull(0)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        var indexInPage = (parts.getOrNull(1)?.toIntOrNull() ?: 0).coerceAtLeast(0)
 
         val collected = LinkedHashMap<String, PullRequestSummary>()
         var batchesScanned = 0
         var moreReposExist = true
 
-        while (batchesScanned < 5 && (collected.size < pageSize || batchesScanned == 0)) {
-            val repoRes = if (indexInPage == 0) {
-                executeProviderCall(providerHint = "bitbucket") {
-                    api.listRepos(wsScope, pagelen = 50, page = repoPage)
-                }
-            } else {
-                executeProviderCall(providerHint = "bitbucket") {
-                    api.listRepos(wsScope, pagelen = 50, page = repoPage)
-                }
-            }
+        while (batchesScanned < ASSIGNED_MAX_BATCHES_PER_CALL && (collected.size < pageSize || batchesScanned == 0)) {
+            val repoRes = getCachedRepoPage(repoPage)
             val repos = repoRes.values
             if (indexInPage >= repos.size) {
                 if (!repoRes.next.isNullOrBlank()) {
@@ -189,13 +219,12 @@ class BitbucketProvider(
                 }
             }
 
-            val endExclusive = minOf(repos.size, indexInPage + 12)
+            val endExclusive = minOf(repos.size, indexInPage + ASSIGNED_BATCH_REPOS)
             val batchRepos = repos.subList(indexInPage, endExclusive)
             val batchPrs = coroutineScope {
-                val sem = Semaphore(4)
                 batchRepos.map { repoDto ->
                     async {
-                        sem.withPermit {
+                        fanOutSemaphore.withPermit {
                             val fullName = repoDto.fullName ?: "${wsScope}/${repoDto.slug ?: repoDto.name}"
                             val (ws, slug) = repoParts(fullName)
                             try {
@@ -241,20 +270,40 @@ class BitbucketProvider(
     }
 
     private suspend fun fetchRepoAssignedPrs(ws: String, slug: String): List<PullRequestSummary> {
-        val qFilter = "reviewers.uuid=\"$accountId\""
-        return try {
-            val res = executeProviderCall(providerHint = "bitbucket") {
-                api.listRepoPulls(ws, slug, states = listOf("OPEN"), pagelen = 50, page = 1, q = qFilter)
+        if (reviewerQFilterSupported) {
+            val qFilter = "reviewers.uuid=\"$accountId\""
+            try {
+                val res = executeProviderCall(providerHint = "bitbucket", maxAttempts = 2) {
+                    api.listRepoPulls(
+                        ws, slug,
+                        states = listOf("OPEN"),
+                        pagelen = 50,
+                        page = 1,
+                        q = qFilter,
+                        sort = "-updated_on",
+                        fields = BB_PR_LIST_FIELDS,
+                    )
+                }
+                return res.values.map { mapBbPr(it).copy(reviewStatesLoaded = false) }
+            } catch (e: ProviderException.ValidationException) {
+                if (e.httpCode != 400) throw e
+                // Reviewer BBQL filter rejected (400): remember for this session so remaining repos and later
+                // refreshes go straight to the client-side filter instead of failing once per repo every sync.
+                reviewerQFilterSupported = false
             }
-            res.values.map { mapBbPr(it) }
-        } catch (e: ProviderException.ValidationException) {
-            if (e.httpCode != 400) throw e
-            // Fallback: reviewer filter not supported by q on this endpoint — filter locally.
-            val res = executeProviderCall(providerHint = "bitbucket") {
-                api.listRepoPulls(ws, slug, states = listOf("OPEN"), pagelen = 50, page = 1, q = null)
-            }
-            res.values.map { mapBbPr(it) }
         }
+        val res = executeProviderCall(providerHint = "bitbucket") {
+            api.listRepoPulls(
+                ws, slug,
+                states = listOf("OPEN"),
+                pagelen = 50,
+                page = 1,
+                q = null,
+                sort = "-updated_on",
+                fields = BB_PR_LIST_FIELDS,
+            )
+        }
+        return res.values.map { mapBbPr(it).copy(reviewStatesLoaded = false) }
     }
 
     /**
@@ -266,9 +315,7 @@ class BitbucketProvider(
     override suspend fun listAllOpenPullRequests(cursor: String?, pageSize: Int): PageResult<PullRequestSummary> {
         if (cursor == "DONE") return PageResult(emptyList(), hasNext = false, nextCursor = null)
         val page = (cursor?.trim()?.toIntOrNull() ?: 1).coerceAtLeast(1)
-        val repoRes = executeProviderCall(providerHint = "bitbucket") {
-            api.listRepos(wsScope, pagelen = 50, page = page)
-        }
+        val repoRes = getCachedRepoPage(page)
         val repos = repoRes.values
         if (repos.isEmpty()) {
             val hasNextEmpty = !repoRes.next.isNullOrBlank()
@@ -280,17 +327,24 @@ class BitbucketProvider(
         val firstError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
 
         coroutineScope {
-            val sem = Semaphore(4)
             repos.map { repoDto ->
                 async {
-                    sem.withPermit {
+                    fanOutSemaphore.withPermit {
                         val fullName = repoDto.fullName ?: "${wsScope}/${repoDto.slug ?: repoDto.name}"
                         val (ws, slug) = repoParts(fullName)
                         try {
                             var prPage = 1
                             while (prPage <= 20) {
                                 val res = executeProviderCall(providerHint = "bitbucket", maxAttempts = 2) {
-                                    api.listRepoPulls(ws, slug, states = listOf("OPEN"), pagelen = 50, page = prPage, q = null)
+                                    api.listRepoPulls(
+                                        ws, slug,
+                                        states = listOf("OPEN"),
+                                        pagelen = 50,
+                                        page = prPage,
+                                        q = null,
+                                        sort = "-updated_on",
+                                        fields = BB_PR_LIST_FIELDS,
+                                    )
                                 }
                                 for (dto in res.values) {
                                     val pr = mapBbPr(dto).copy(reviewStatesLoaded = false)
@@ -1076,6 +1130,11 @@ class BitbucketProvider(
     }
 
     companion object {
+        internal const val REPO_PAGE_SIZE = 50
+        internal const val REPO_CACHE_TTL_MS = 60_000L
+        internal const val ASSIGNED_BATCH_REPOS = 16
+        internal const val ASSIGNED_MAX_BATCHES_PER_CALL = 4
+
         fun extractTaskId(taskUrl: String): String? =
             taskUrl.trimEnd('/').substringAfterLast('/').takeIf { it.isNotBlank() && it != "/" }
 

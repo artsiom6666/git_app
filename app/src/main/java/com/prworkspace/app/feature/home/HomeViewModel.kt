@@ -131,7 +131,7 @@ class HomeViewModel @Inject constructor(
 
     fun refreshWorkspace(workspaceId: String) {
         viewModelScope.launch {
-            prRepository.syncWorkspace(workspaceId)
+            prRepository.syncWorkspace(workspaceId, maxAssignedPages = 2, maxAllOpenPages = 2)
         }
     }
 
