@@ -407,6 +407,98 @@ class ProviderContractTest {
         }
     }
 
+    @Test
+    fun `bitbucket listAllOpenPullRequests returns PRs without reviewer filter`() = runBlocking {
+        MockWebServer().use { server ->
+            val (provider, _) = bbSetup(server)
+            server.enqueue(MockResponse().setBody("{\"size\":2,\"page\":1,\"pagelen\":50,\"values\":[{\"name\":\"r1\",\"slug\":\"r1\",\"full_name\":\"acme/r1\"},{\"name\":\"r2\",\"slug\":\"r2\",\"full_name\":\"acme/r2\"}]}"))
+            server.enqueue(MockResponse().setBody("{\"size\":1,\"values\":[{\"id\":31,\"title\":\"Other person PR 31\",\"state\":\"OPEN\",\"author\":{\"uuid\":\"{u-other}\",\"display_name\":\"Other\"},\"source\":{\"branch\":{\"name\":\"feat-31\"}},\"destination\":{\"branch\":{\"name\":\"main\"},\"repository\":{\"full_name\":\"acme/r1\"}}}]}"))
+            server.enqueue(MockResponse().setBody("{\"size\":1,\"values\":[{\"id\":32,\"title\":\"Other person PR 32\",\"state\":\"OPEN\",\"author\":{\"uuid\":\"{u-other2}\",\"display_name\":\"Other2\"},\"source\":{\"branch\":{\"name\":\"feat-32\"}},\"destination\":{\"branch\":{\"name\":\"main\"},\"repository\":{\"full_name\":\"acme/r2\"}}}]}"))
+
+            val page = provider.listAllOpenPullRequests(null, 50)
+            assertEquals(setOf(31L, 32L), page.items.map { it.number }.toSet())
+            assertTrue(page.items.all { !it.reviewStatesLoaded })
+
+            server.takeRequest() // listRepos
+            val seenPaths = mutableListOf<String>()
+            repeat(server.requestCount - 1) {
+                val req = server.takeRequest()
+                seenPaths.add(req.path.orEmpty())
+                assertNull("No reviewer filter q expected: ${req.path}", req.requestUrl!!.queryParameter("q"))
+            }
+            assertTrue(seenPaths.any { it.startsWith("/2.0/repositories/acme/r1/pullrequests") })
+            assertTrue(seenPaths.any { it.startsWith("/2.0/repositories/acme/r2/pullrequests") })
+        }
+    }
+
+    @Test
+    fun `github GraphQL listAllOpenPullRequests loads open PRs across visible repos`() = runBlocking {
+        MockWebServer().use { server ->
+            val provider = ghSetup(server, useGraphQl = true)
+            fun node(num: Int, title: String, repo: String) = """
+                {
+                  "number": $num, "title": "$title", "body": null, "isDraft": false, "state": "OPEN",
+                  "createdAt": "2026-12-20T10:00:00Z", "updatedAt": "2026-12-26T10:00:0${num % 10}Z",
+                  "url": "https://github.com/$repo/pull/$num",
+                  "headRefName": "feat$num", "baseRefName": "main", "headRefOid": "h$num", "baseRefOid": "b$num",
+                  "author": {"login": "alice", "databaseId": 11},
+                  "repository": {"nameWithOwner": "$repo"},
+                  "assignees": {"nodes": []}, "reviewRequests": {"nodes": []}
+                }
+            """.trimIndent()
+            val body1 = """
+            {"data":{"viewer":{"repositories":{"pageInfo":{"hasNextPage":true,"endCursor":"repoCursor2"},"nodes":[
+              {"nameWithOwner":"org/r1","isArchived":false,"pullRequests":{"nodes":[${node(201, "Org PR A", "org/r1")}]}},
+              {"nameWithOwner":"org/archived","isArchived":true,"pullRequests":{"nodes":[${node(999, "Should skip archived", "org/archived")}]}}
+            ]}}}}
+            """.trimIndent()
+            val body2 = """
+            {"data":{"viewer":{"repositories":{"pageInfo":{"hasNextPage":false,"endCursor":"repoCursor3"},"nodes":[
+              {"nameWithOwner":"org/r2","isArchived":false,"pullRequests":{"nodes":[${node(202, "Org PR B", "org/r2")}]}}
+            ]}}}}
+            """.trimIndent()
+            server.enqueue(MockResponse().setBody(body1))
+            server.enqueue(MockResponse().setBody(body2))
+
+            val page1 = provider.listAllOpenPullRequests(null, 50)
+            assertEquals(listOf(201L), page1.items.map { it.number })
+            assertFalse(page1.items.first().reviewStatesLoaded)
+            assertTrue(page1.hasNext)
+            assertEquals("GQL:repoCursor2", page1.nextCursor)
+
+            val page2 = provider.listAllOpenPullRequests(page1.nextCursor, 50)
+            assertEquals(listOf(202L), page2.items.map { it.number })
+            assertFalse(page2.hasNext)
+
+            val req1 = server.takeRequest()
+            assertEquals("/graphql", req1.path)
+            val req2Body = server.takeRequest().body.readUtf8()
+            assertTrue(req2Body.contains("repoCursor2"))
+        }
+    }
+
+    @Test
+    fun `github REST listAllOpenPullRequests scans non-archived repos via listRepoPulls`() = runBlocking {
+        MockWebServer().use { server ->
+            val provider = ghSetup(server, useGraphQl = false)
+            server.enqueue(MockResponse().setBody("[{\"id\":1,\"name\":\"r1\",\"full_name\":\"me/r1\",\"archived\":false},{\"id\":2,\"name\":\"arch\",\"full_name\":\"me/arch\",\"archived\":true}]"))
+            server.enqueue(MockResponse().setBody("[{\"id\":1001,\"number\":5,\"title\":\"Rest open PR\",\"state\":\"open\",\"user\":{\"id\":99,\"login\":\"bob\"},\"head\":{\"ref\":\"feat\",\"sha\":\"s1\"},\"base\":{\"ref\":\"main\",\"sha\":\"m1\",\"repo\":{\"id\":1,\"name\":\"r1\",\"full_name\":\"me/r1\"}},\"html_url\":\"https://github.com/me/r1/pull/5\",\"created_at\":\"2026-12-20T10:00:00Z\",\"updated_at\":\"2026-12-26T10:00:00Z\"}]"))
+
+            val page = provider.listAllOpenPullRequests(null, 50)
+            assertEquals(listOf(5L), page.items.map { it.number })
+            assertEquals("me/r1", page.items.first().repositoryFullName)
+            assertFalse(page.items.first().reviewStatesLoaded)
+            assertFalse(page.hasNext)
+
+            val repoListReq = server.takeRequest()
+            assertTrue(repoListReq.path!!.startsWith("/user/repos"))
+            val pullsReq = server.takeRequest()
+            assertEquals("/repos/me/r1/pulls", pullsReq.requestUrl!!.encodedPath)
+            assertEquals("open", pullsReq.requestUrl!!.queryParameter("state"))
+            assertEquals(2, server.requestCount) // archived repo skipped
+        }
+    }
+
     // ---- GitHub tests ----
 
     @Test

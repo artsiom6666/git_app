@@ -257,6 +257,85 @@ class BitbucketProvider(
         }
     }
 
+    /** Open PRs across workspace repositories (not filtered by reviewer or author), scanned incrementally. */
+    override suspend fun listAllOpenPullRequests(cursor: String?, pageSize: Int): PageResult<PullRequestSummary> {
+        val cleanCursor = cursor?.takeIf { it.isNotBlank() && !it.startsWith("http") } ?: "1:0"
+        val parts = cleanCursor.split(':')
+        var repoPage = parts.getOrNull(0)?.toIntOrNull() ?: 1
+        var indexInPage = parts.getOrNull(1)?.toIntOrNull() ?: 0
+
+        val collected = LinkedHashMap<String, PullRequestSummary>()
+        var batchesScanned = 0
+        var moreReposExist = true
+
+        while (batchesScanned < 4 && (collected.size < pageSize || batchesScanned == 0)) {
+            val repoRes = executeProviderCall(providerHint = "bitbucket") {
+                api.listRepos(wsScope, pagelen = 50, page = repoPage)
+            }
+            val repos = repoRes.values
+            if (indexInPage >= repos.size) {
+                if (!repoRes.next.isNullOrBlank()) {
+                    repoPage += 1
+                    indexInPage = 0
+                    batchesScanned++
+                    continue
+                } else {
+                    moreReposExist = false
+                    break
+                }
+            }
+
+            val endExclusive = minOf(repos.size, indexInPage + 12)
+            val batchRepos = repos.subList(indexInPage, endExclusive)
+            val batchPrs = coroutineScope {
+                val sem = Semaphore(4)
+                batchRepos.map { repoDto ->
+                    async {
+                        sem.withPermit {
+                            val fullName = repoDto.fullName ?: "${wsScope}/${repoDto.slug ?: repoDto.name}"
+                            val (ws, slug) = repoParts(fullName)
+                            try {
+                                val res = executeProviderCall(providerHint = "bitbucket", maxAttempts = 2) {
+                                    api.listRepoPulls(ws, slug, states = listOf("OPEN"), pagelen = 100, page = 1, q = null)
+                                }
+                                res.values.map { mapBbPr(it).copy(reviewStatesLoaded = false) }
+                            } catch (c: CancellationException) {
+                                throw c
+                            } catch (_: Exception) {
+                                emptyList<PullRequestSummary>()
+                            }
+                        }
+                    }
+                }.awaitAll().flatten()
+            }
+            for (pr in batchPrs) {
+                if (pr.state == PrState.OPEN) collected["${pr.repositoryId}:${pr.id}"] = pr.copy(reviewStatesLoaded = false)
+            }
+
+            batchesScanned++
+            if (endExclusive < repos.size) {
+                indexInPage = endExclusive
+                moreReposExist = true
+            } else if (!repoRes.next.isNullOrBlank()) {
+                repoPage += 1
+                indexInPage = 0
+                moreReposExist = true
+            } else {
+                moreReposExist = false
+            }
+
+            if (collected.size >= pageSize) break
+            if (!moreReposExist) break
+        }
+
+        val items = collected.values.sortedWith(compareByDescending<PullRequestSummary> { it.updatedAt }.thenByDescending { it.number })
+        return PageResult(
+            items = items,
+            hasNext = moreReposExist,
+            nextCursor = if (moreReposExist) "$repoPage:$indexInPage" else null,
+        )
+    }
+
     override suspend fun enrichReviewStates(prs: List<PullRequestSummary>): List<PullRequestSummary> = prs
 
     override suspend fun getPullRequest(prKey: PrKey): PullRequestSummary {
