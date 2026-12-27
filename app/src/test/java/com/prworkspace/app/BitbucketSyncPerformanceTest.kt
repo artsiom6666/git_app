@@ -179,8 +179,9 @@ class BitbucketSyncPerformanceTest {
             val provider = bbProvider(server)
 
             val page1 = provider.listAssignedPullRequests(null, 50)
-            // Only first concurrent batch (at most ASSIGNED_BATCH_REPOS=16 repos) may attempt the q filter.
-            assertTrue("Expected bounded first-batch q attempts, got ${qRequests.size}", qRequests.size in 1..16)
+            // Only first concurrent batch (at most ASSIGNED_BATCH_REPOS=16 repos) may attempt q filters;
+            // each repo can try at most two q forms (draft+reviewer, then reviewer-only) before unfiltered fallback.
+            assertTrue("Expected bounded first-batch q attempts, got ${qRequests.size}", qRequests.size in 1..32)
             // All 20 repos produced exactly one unfiltered fallback call, and local filter kept only my PRs.
             assertEquals(20, slugsWithoutQ.size)
             assertEquals(20, page1.items.size)
@@ -307,6 +308,94 @@ class BitbucketSyncPerformanceTest {
             val result = provider.listAllOpenPullRequests(null, 50)
             assertEquals(8, result.items.size)
             assertTrue("Expected concurrent repo fan-out (>4 in flight), peak was ${peak.get()}", peak.get() >= 6)
+        }
+    }
+
+    @Test
+    fun `Bitbucket list queues exclude draft PRs via BBQL and client-side guard`() = runBlocking {
+        MockWebServer().use { server ->
+            val allOpenQ = ConcurrentLinkedQueue<String?>()
+            val authoredQ = ConcurrentLinkedQueue<String?>()
+            val assignedQ = ConcurrentLinkedQueue<String?>()
+            server.dispatcher = object : MockDispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.requestUrl!!.encodedPath
+                    val q = request.requestUrl!!.queryParameter("q")
+                    val mixedValues = """
+                        {"id":101,"title":"Real open","state":"OPEN","draft":false,"author":{"uuid":"{other}"},"reviewers":[{"uuid":"{acc-uuid-1}"}],"destination":{"repository":{"full_name":"acme/{REPO}"}}},
+                        {"id":102,"title":"Draft 1","state":"OPEN","draft":true,"author":{"uuid":"{acc-uuid-1}"},"reviewers":[{"uuid":"{acc-uuid-1}"}],"destination":{"repository":{"full_name":"acme/{REPO}"}}},
+                        {"id":103,"title":"Draft 2","state":"OPEN","draft":true,"author":{"uuid":"{acc-uuid-1}"},"reviewers":[],"destination":{"repository":{"full_name":"acme/{REPO}"}}}
+                    """.trimIndent()
+                    return when {
+                        path == "/2.0/repositories/acme" -> MockResponse().setBody(reposJson(2, 1, hasNext = false))
+                        path.startsWith("/2.0/workspaces/acme/pullrequests/") -> {
+                            authoredQ.add(q)
+                            val v = mixedValues.replace("{REPO}", "authored").replace("\"{other}\"", "\"{acc-uuid-1}\"").replace("values", "values")
+                            MockResponse().setBody("{\"size\":3,\"values\":[$v]}")
+                        }
+                        path.endsWith("/pullrequests") -> {
+                            val slug = path.removePrefix("/2.0/repositories/acme/").removeSuffix("/pullrequests")
+                            if (q != null && q.contains("reviewers.uuid")) assignedQ.add(q) else allOpenQ.add(q)
+                            val v = mixedValues.replace("{REPO}", slug)
+                            MockResponse().setBody("{\"size\":3,\"values\":[$v]}")
+                        }
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            val provider = bbProvider(server)
+
+            val allOpen = provider.listAllOpenPullRequests(null, 50)
+            assertEquals(setOf(101L), allOpen.items.map { it.number }.toSet())
+            assertEquals(2, allOpen.items.size) // one non-draft PR per repo (distinct repositoryId keys)
+            assertTrue(allOpen.items.none { it.isDraft })
+            assertTrue(allOpenQ.isNotEmpty() && allOpenQ.all { it == "draft = false" })
+
+            val authored = provider.listAuthoredPullRequests(null, 50)
+            assertEquals(listOf(101L), authored.items.map { it.number })
+            assertTrue(authored.items.none { it.isDraft })
+            assertEquals(listOf("draft = false"), authoredQ.toList())
+
+            assignedQ.clear()
+            val assigned = provider.listAssignedPullRequests(null, 50)
+            assertTrue(assigned.items.isNotEmpty() && assigned.items.none { it.isDraft })
+            assertTrue(assignedQ.isNotEmpty() && assignedQ.all { it == "reviewers.uuid=\"{acc-uuid-1}\" AND draft = false" })
+        }
+    }
+
+    @Test
+    fun `Bitbucket draft BBQL 400 disables draft q for session while still excluding drafts locally`() = runBlocking {
+        MockWebServer().use { server ->
+            val qAttempts = AtomicInteger(0)
+            server.dispatcher = object : MockDispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.requestUrl!!.encodedPath
+                    if (path == "/2.0/repositories/acme") {
+                        return MockResponse().setBody(reposJson(2, 1, hasNext = false))
+                    }
+                    val q = request.requestUrl!!.queryParameter("q")
+                    if (q != null) {
+                        qAttempts.incrementAndGet()
+                        return MockResponse().setResponseCode(400).setBody("""{"error":{"message":"Bad filter"}}""")
+                    }
+                    return MockResponse().setBody(
+                        """{"size":3,"values":[
+                            {"id":1,"title":"Real","state":"OPEN","draft":false,"author":{"uuid":"{acc-uuid-1}"},"reviewers":[{"uuid":"{acc-uuid-1}"}],"destination":{"repository":{"full_name":"acme/r1"}}},
+                            {"id":2,"title":"Draft","state":"OPEN","draft":true,"author":{"uuid":"{acc-uuid-1}"},"reviewers":[{"uuid":"{acc-uuid-1}"}],"destination":{"repository":{"full_name":"acme/r1"}}}
+                        ]}"""
+                    )
+                }
+            }
+            val provider = bbProvider(server)
+            val allOpen = provider.listAllOpenPullRequests(null, 50)
+            assertTrue(allOpen.items.isNotEmpty() && allOpen.items.none { it.isDraft })
+
+            // draftQFilterSupported is now memoized false: authored request must not even try q=draft=false.
+            qAttempts.set(0)
+            val authored = provider.listAuthoredPullRequests(null, 50)
+            assertEquals(0, qAttempts.get())
+            assertEquals(1, authored.items.size)
+            assertFalse(authored.items.first().isDraft)
         }
     }
 

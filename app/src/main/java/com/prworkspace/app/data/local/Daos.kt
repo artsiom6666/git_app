@@ -91,6 +91,9 @@ interface PullRequestDao {
     @Query("DELETE FROM pull_requests WHERE workspaceId = :workspaceId")
     suspend fun deleteForWorkspace(workspaceId: String)
 
+    @Query("DELETE FROM pull_requests WHERE workspaceId = :workspaceId AND isDraft = 1")
+    suspend fun deleteDraftsForWorkspace(workspaceId: String)
+
 
     @Query("DELETE FROM pull_requests WHERE workspaceId = :workspaceId AND repoId = :repoId AND prId = :prId")
     suspend fun deleteOne(workspaceId: String, repoId: String, prId: String)
