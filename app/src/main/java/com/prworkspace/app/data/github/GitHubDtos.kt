@@ -4,6 +4,9 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
+data class GhOrg(val login: String = "")
+
+@Serializable
 data class GhUser(
     val id: Long,
     val login: String = "",
