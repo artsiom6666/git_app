@@ -11,6 +11,7 @@ import com.prworkspace.app.data.repository.PrRepository
 import com.prworkspace.app.data.repository.WorkspaceRepository
 import com.prworkspace.app.domain.pr.PrActionUseCases
 import com.prworkspace.app.domain.pr.PrQueueClassifier
+import com.prworkspace.app.domain.pr.WorkspaceOpenPrs
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +24,10 @@ import javax.inject.Inject
 data class WorkspaceQueueUiState(
     val workspace: Workspace? = null,
     val sections: Map<PrSection, List<PullRequestItem>> = emptyMap(),
+    val allOpenPrs: List<PullRequestItem> = emptyList(),
+    val searchQuery: String = "",
+    /** Section IDs currently expanded by the user. Defaults to empty -> all sections closed by default. */
+    val expandedSections: Set<String> = emptySet(),
     val isRefreshing: Boolean = false,
     val repositoryFilter: String? = null,
     val repositoryOptions: List<String> = emptyList(),
@@ -34,6 +39,8 @@ data class WorkspaceQueueUiState(
 private data class WsExtras(
     val isRefreshing: Boolean = false,
     val repositoryFilter: String? = null,
+    val searchQuery: String = "",
+    val expandedSections: Set<String> = emptySet(),
     val banner: String? = null,
     val isLoadingMore: Boolean = false,
 )
@@ -62,9 +69,15 @@ class WorkspaceQueueViewModel @Inject constructor(
         val sections = if (ws != null) {
             PrQueueClassifier.buildForWorkspace(ws, prs, ex.repositoryFilter)
         } else emptyMap()
+        val allOpen = if (ws != null && ws.enabled) {
+            WorkspaceOpenPrs.forWorkspace(prs, ws, ex.repositoryFilter)
+        } else emptyList()
         WorkspaceQueueUiState(
             workspace = ws,
             sections = sections,
+            allOpenPrs = allOpen,
+            searchQuery = ex.searchQuery,
+            expandedSections = ex.expandedSections,
             isRefreshing = ex.isRefreshing,
             repositoryFilter = ex.repositoryFilter,
             repositoryOptions = prs.map { it.repositoryFullName }.distinct().sorted(),
@@ -97,6 +110,16 @@ class WorkspaceQueueViewModel @Inject constructor(
         extras.value = extras.value.copy(repositoryFilter = filter)
     }
 
+    fun setSearchQuery(query: String) {
+        extras.value = extras.value.copy(searchQuery = query)
+    }
+
+    fun toggleSection(sectionId: String) {
+        val current = extras.value.expandedSections
+        val updated = if (sectionId in current) current - sectionId else current + sectionId
+        extras.value = extras.value.copy(expandedSections = updated)
+    }
+
     fun dismissBanner() {
         extras.value = extras.value.copy(banner = null)
     }
@@ -107,6 +130,7 @@ class WorkspaceQueueViewModel @Inject constructor(
             var added = 0
             added += prRepository.loadMoreQueue(workspaceId, "ASSIGNED").getOrDefault(0)
             added += prRepository.loadMoreQueue(workspaceId, "AUTHORED").getOrDefault(0)
+            added += prRepository.loadMoreQueue(workspaceId, "ALL_OPEN").getOrDefault(0)
             extras.value = extras.value.copy(
                 isLoadingMore = false,
                 banner = if (added == 0) "No additional pull requests found." else "Loaded $added more pull requests.",

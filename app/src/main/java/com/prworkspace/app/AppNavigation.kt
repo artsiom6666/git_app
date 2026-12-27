@@ -64,6 +64,8 @@ fun PrWorkspaceNavHost(lineWrap: Boolean) {
                     onCreatePr = { wsId?.let { id -> navController.navigate(CreatePrRoute(id)) } },
                     onOpenPr = { repo, num -> wsId?.let { id -> navController.navigate(PrDetailRoute(id, repo, num)) } },
                     onSetRepoFilter = vm::setRepositoryFilter,
+                    onSearchChange = vm::setSearchQuery,
+                    onToggleSection = vm::toggleSection,
                     onLoadMore = vm::loadMore,
                     onDismissBanner = vm::dismissBanner,
                     onRename = { name -> wsId?.let { sharedSettingsViewModel.renameWorkspace(it, name) } },

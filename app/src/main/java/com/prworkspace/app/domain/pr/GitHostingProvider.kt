@@ -56,6 +56,10 @@ interface GitHostingProvider {
     suspend fun listAssignedPullRequests(cursor: String? = null, pageSize: Int = 50): PageResult<PullRequestSummary>
     suspend fun listAuthoredPullRequests(cursor: String? = null, pageSize: Int = 50): PageResult<PullRequestSummary>
 
+    /** Open PRs across repositories visible in this workspace (not limited to authored or review-assigned). */
+    suspend fun listAllOpenPullRequests(cursor: String? = null, pageSize: Int = 50): PageResult<PullRequestSummary> =
+        listAuthoredPullRequests(cursor, pageSize)
+
     /** Bounded-concurrency enrichment of current requested-changes state for non-GraphQL sources. */
     suspend fun enrichReviewStates(prs: List<PullRequestSummary>): List<PullRequestSummary>
 

@@ -96,7 +96,7 @@ class PrRepository @Inject constructor(
      * Syncs a single workspace's queues. Never throws provider/network errors to the caller;
      * per-queue failures are recorded and cached data is preserved and surfaced as stale.
      */
-    suspend fun syncWorkspace(workspaceId: String, maxPagesPerQueue: Int = 4): WorkspaceSyncReport {
+    suspend fun syncWorkspace(workspaceId: String, maxPagesPerQueue: Int = 4, maxAllOpenPages: Int = 1): WorkspaceSyncReport {
         val ws = workspaceRepository.getById(workspaceId) ?: return WorkspaceSyncReport(
             workspaceId, WorkspaceHealth.ERROR, mapOf("workspace" to "Workspace not found"), 0,
         )
@@ -202,6 +202,43 @@ class PrRepository @Inject constructor(
                 syncStateDao.upsert(QueueSyncStateEntity(workspaceId, "AUTHORED", null, false, clock.nowMillis(), msg))
             }
 
+            // All open PRs queue (visible repositories, not only authored/assigned). Lighter payload sets
+            // reviewStatesLoaded=false so PrSummaryMerger never overwrites enriched review states.
+            try {
+                var cursor: String? = null
+                var pageIndex = 0
+                var exhausted = false
+                while (pageIndex < maxAllOpenPages) {
+                    val pageResult = provider.listAllOpenPullRequests(cursor, pageSize = 50)
+                    val currentCached = pullRequestDao.getForWorkspace(workspaceId).associateBy { it.repoId to it.prId }
+                    val merged = pageResult.items.filter { it.state == PrState.OPEN }.map { fresh ->
+                        val key = fresh.repositoryId to fresh.id
+                        syncedCompositeIds.add(key)
+                        PrSummaryMerger.mergeWithCache(
+                            fresh.copy(reviewStatesLoaded = false),
+                            currentCached[key]?.toDomain(),
+                        ).toEntity(workspaceId, currentCached[key]?.detailSyncedAt)
+                    }
+                    if (merged.isNotEmpty()) pullRequestDao.upsertAll(merged)
+                    pageIndex++
+                    cursor = pageResult.nextCursor
+                    if (!pageResult.hasNext) {
+                        exhausted = true
+                        break
+                    }
+                }
+                syncStateDao.upsert(
+                    QueueSyncStateEntity(workspaceId, "ALL_OPEN", cursor, exhausted, clock.nowMillis(), null)
+                )
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Throwable) {
+                val msg = Redactor.redact(e.message ?: "Failed to sync all open PRs")
+                queueErrors["allOpen"] = msg
+                queueFailures.add(e)
+                syncStateDao.upsert(QueueSyncStateEntity(workspaceId, "ALL_OPEN", null, false, clock.nowMillis(), msg))
+            }
+
             // Only prune stale open rows when ALL open queues completed cleanly (no partial deletion of valid cache).
             if (queueErrors.isEmpty()) {
                 val existing = pullRequestDao.getForWorkspace(workspaceId)
@@ -272,8 +309,13 @@ class PrRepository @Inject constructor(
             val state = syncStateDao.get(workspaceId, queueType)
             if (state?.exhausted == true) return Result.success(0)
             val cursor = state?.nextCursor
-            val result = if (queueType == "ASSIGNED") provider.listAssignedPullRequests(cursor, 50)
-                else provider.listAuthoredPullRequests(cursor, 50)
+            val result = when (queueType) {
+                "ASSIGNED" -> provider.listAssignedPullRequests(cursor, 50)
+                "ALL_OPEN" -> provider.listAllOpenPullRequests(cursor, 50).let { page ->
+                    page.copy(items = page.items.map { it.copy(reviewStatesLoaded = false) })
+                }
+                else -> provider.listAuthoredPullRequests(cursor, 50)
+            }
             val cached = pullRequestDao.getForWorkspace(workspaceId).associateBy { it.repoId to it.prId }
             val entities = result.items.map { fresh ->
                 val key = fresh.repositoryId to fresh.id

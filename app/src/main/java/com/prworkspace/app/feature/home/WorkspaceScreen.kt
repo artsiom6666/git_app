@@ -9,15 +9,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.DropdownMenu
@@ -28,6 +33,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -41,19 +47,29 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.prworkspace.app.core.common.RelativeTime
 import com.prworkspace.app.core.model.PrSection
-import com.prworkspace.app.core.model.WorkspaceHealth
+import com.prworkspace.app.core.model.PullRequestItem
+import com.prworkspace.app.domain.pr.WorkspaceOpenPrs
+import com.prworkspace.app.ui.components.CollapsibleSectionHeader
+import com.prworkspace.app.ui.components.PullRequestRowCard
+import com.prworkspace.app.ui.components.WorkspaceHealthChip
+import com.prworkspace.app.ui.components.providerLabel
 import com.prworkspace.app.feature.settings.ConfirmRemoveWorkspaceDialog
 import com.prworkspace.app.feature.settings.RenameWorkspaceDialog
 import com.prworkspace.app.feature.settings.ReplaceTokenDialog
-import com.prworkspace.app.ui.components.PullRequestRowCard
-import com.prworkspace.app.ui.components.SectionHeader
-import com.prworkspace.app.ui.components.WorkspaceHealthChip
-import com.prworkspace.app.ui.components.providerLabel
+
+private data class WsSectionSpec(
+    val id: String,
+    val title: String,
+    val items: List<PullRequestItem>,
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -69,6 +85,8 @@ fun WorkspaceScreen(
     onRename: (String) -> Unit,
     onReplaceToken: (CharArray, String?) -> Unit,
     onRemoveWorkspace: () -> Unit,
+    onSearchChange: (String) -> Unit = {},
+    onToggleSection: (String) -> Unit = {},
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     var filterMenuExpanded by remember { mutableStateOf(false) }
@@ -77,6 +95,25 @@ fun WorkspaceScreen(
     var showRemoveConfirm by remember { mutableStateOf(false) }
 
     val ws = state.workspace
+    val focusManager = LocalFocusManager.current
+    val searching = state.searchQuery.isNotBlank()
+
+    val sectionSpecs = listOf(
+        WsSectionSpec(PrSection.NEEDS_ATTENTION.name, PrSection.NEEDS_ATTENTION.displayTitle, state.sections[PrSection.NEEDS_ATTENTION].orEmpty()),
+        WsSectionSpec(PrSection.ASSIGNED_TO_ME.name, PrSection.ASSIGNED_TO_ME.displayTitle, state.sections[PrSection.ASSIGNED_TO_ME].orEmpty()),
+        WsSectionSpec(PrSection.MY_OPEN_PRS.name, PrSection.MY_OPEN_PRS.displayTitle, state.sections[PrSection.MY_OPEN_PRS].orEmpty()),
+        WsSectionSpec(WorkspaceOpenPrs.ALL_OPEN_SECTION_ID, WorkspaceOpenPrs.ALL_OPEN_SECTION_TITLE, state.allOpenPrs),
+    )
+    val visibleSpecs = sectionSpecs
+        .map { spec ->
+            val filtered = if (searching) {
+                spec.items.filter { WorkspaceOpenPrs.matchesQuery(it.pr, state.searchQuery) }
+            } else {
+                spec.items
+            }
+            spec.copy(items = filtered)
+        }
+        .let { list -> if (searching) list.filter { it.items.isNotEmpty() } else list }
 
     Scaffold(
         topBar = {
@@ -118,10 +155,10 @@ fun WorkspaceScreen(
         PullToRefreshBox(
             isRefreshing = state.isRefreshing,
             onRefresh = onRefresh,
-            modifier = Modifier.fillMaxSize().padding(padding),
+            modifier = Modifier.fillMaxSize().padding(padding).imePadding(),
         ) {
             LazyColumn(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().testTag("ws_sections_list"),
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
                 item(key = "header") {
@@ -174,8 +211,36 @@ fun WorkspaceScreen(
                     }
                 }
 
+                item(key = "ws_search") {
+                    OutlinedTextField(
+                        value = state.searchQuery,
+                        onValueChange = onSearchChange,
+                        label = { Text("Search PRs") },
+                        placeholder = { Text("Title, repo, #number, author…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (state.searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { onSearchChange("") }) {
+                                    Icon(Icons.Outlined.Close, contentDescription = "Clear PR search")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus(force = true) }),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .testTag("ws_search_input"),
+                    )
+                }
+
                 item(key = "ws_filter") {
-                    Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
                         Box {
                             FilterChip(
                                 selected = state.repositoryFilter != null,
@@ -189,36 +254,84 @@ fun WorkspaceScreen(
                                 }
                             }
                         }
-                    }
-                }
-
-                for (section in PrSection.entries) {
-                    val list = state.sections[section].orEmpty()
-                    item(key = "ws_sec_${section.name}") {
-                        SectionHeader(title = section.displayTitle, count = list.size)
-                    }
-                    if (list.isEmpty()) {
-                        item(key = "ws_empty_${section.name}") {
+                        if (searching) {
+                            val matchCount = visibleSpecs.sumOf { it.items.size }
                             Text(
-                                "None",
-                                style = MaterialTheme.typography.bodySmall,
+                                "$matchCount match${if (matchCount == 1) "" else "es"}",
+                                style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                                modifier = Modifier.testTag("ws_search_match_count"),
                             )
                         }
-                    } else {
-                        items(items = list, key = { it.key }) { item ->
-                            PullRequestRowCard(item = item, nowMillis = state.nowMillis, onClick = {
-                                onOpenPr(item.pr.repositoryFullName, item.pr.number)
-                            })
+                    }
+                }
+
+                if (searching && visibleSpecs.isEmpty()) {
+                    item(key = "ws_search_empty") {
+                        Column(
+                            Modifier.fillMaxWidth().padding(24.dp).testTag("ws_search_empty"),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                "No pull requests match \"${state.searchQuery.trim()}\"",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "Try another title, repository, or #number.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            TextButton(onClick = { onSearchChange("") }) { Text("Clear search") }
+                        }
+                    }
+                } else {
+                    for (spec in visibleSpecs) {
+                        // Sections default to closed; non-empty search auto-expands matching sections.
+                        val expanded = searching || state.expandedSections.contains(spec.id)
+                        item(key = "ws_sec_${spec.id}") {
+                            CollapsibleSectionHeader(
+                                title = spec.title,
+                                count = spec.items.size,
+                                expanded = expanded,
+                                onToggle = { onToggleSection(spec.id) },
+                                testTag = "ws_section_header_${spec.id}",
+                            )
+                        }
+                        if (expanded) {
+                            if (spec.items.isEmpty()) {
+                                item(key = "ws_empty_${spec.id}") {
+                                    Text(
+                                        "None",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                                    )
+                                }
+                            } else {
+                                // Prefix keys with section id: a PR may legitimately appear in both a priority
+                                // section and "All open PRs" at once (duplicate LazyColumn keys would crash).
+                                items(items = spec.items, key = { item -> "${spec.id}:${item.key}" }) { item ->
+                                    PullRequestRowCard(
+                                        item = item,
+                                        nowMillis = state.nowMillis,
+                                        sectionTitleOverride = spec.title,
+                                        onClick = { onOpenPr(item.pr.repositoryFullName, item.pr.number) },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
 
-                item(key = "ws_more") {
-                    Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                        OutlinedButton(onClick = onLoadMore, enabled = !state.isLoadingMore) {
-                            Text(if (state.isLoadingMore) "Loading…" else "Load more")
+                if (!searching && state.expandedSections.isNotEmpty()) {
+                    item(key = "ws_more") {
+                        Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                            OutlinedButton(onClick = onLoadMore, enabled = !state.isLoadingMore) {
+                                Text(if (state.isLoadingMore) "Loading…" else "Load more")
+                            }
                         }
                     }
                 }
