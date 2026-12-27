@@ -93,7 +93,7 @@ sealed class ProviderException(
                         else -> ForbiddenException(
                             "Insufficient permissions or scope (403).${
                                 if (providerHint.contains("bitbucket", true)) {
-                                    " Verify personal API token scopes (read:user, read:workspace, read:repository, read:pullrequest, write:pullrequest)."
+                                    " Verify personal API token scopes: read:user:bitbucket, read:workspace:bitbucket, read:repository:bitbucket, read:pullrequest:bitbucket, write:pullrequest:bitbucket."
                                 } else {
                                     " Fine-grained tokens need Pull requests (write), Contents (write), Issues (write) and Metadata (read)."
                                 }

@@ -96,12 +96,14 @@ Organization SSO authorization and fine-grained token resource selection / org a
 
 ### Bitbucket Cloud (personal API token)
 
-Basic auth with Atlassian account email + API token, scopes:
+Basic auth with Atlassian account email + API token. Create at `https://id.atlassian.com/manage-profile/security/api-tokens` using **Create API token with scopes**, select **Bitbucket** as the app (not Jira), and grant scopes (scopes do not imply one another; `write` does not include `read`):
 
 - `read:user:bitbucket`
 - `read:workspace:bitbucket`
 - `read:repository:bitbucket`
 - `read:pullrequest:bitbucket`
 - `write:pullrequest:bitbucket`
+
+`write:repository:bitbucket` and `admin:*` scopes are **not** required (branch sync opens Bitbucket's web UI). These exact scope IDs and a Copy button are also shown on the Add workspace screen. Workspace access tokens use access-token scope names (`repository`, `pullrequest`, `pullrequest:write`).
 
 Workspace access tokens (Bearer + workspace slug) are supported as a secondary auth kind; actions are attributed to the access-token identity and the UI states this explicitly.

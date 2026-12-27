@@ -525,14 +525,14 @@ class BitbucketProvider(
 
         val ws = pr.repositoryFullName.substringBefore('/')
         val slug = pr.repositoryFullName.substringAfter('/')
-        val targetSha = pr.targetSha?.ifBlank { null } ?: pr.targetBranch
-        val sourceSha = pr.sourceSha?.ifBlank { null } ?: pr.sourceBranch
-        // Three-dot semantics via commit range; per-path query avoids downloading other files.
-        val spec = "$targetSha..$sourceSha"
         val parentJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
-        return try {
+
+        // Primary: the PR's own diff endpoint (redirects to Bitbucket's canonical PR revspec), so the diff
+        // matches exactly what /pullrequests/{id}/diffstat listed in the Files tab and supports per-path filtering.
+        var primaryErrorNote: String? = null
+        val primaryResult: FileDiffState? = try {
             val state = streamProviderBody(providerHint = "bitbucket", openCall = {
-                api.getPathDiff(ws, slug, spec, file.path, binary = true)
+                api.getPullPathDiff(ws, slug, pr.number.toLong(), file.path, binary = true)
             }) { stream ->
                 DiffEngine.parseFilePatch(
                     input = stream,
@@ -542,14 +542,64 @@ class BitbucketProvider(
                     fileKnownGenerated = file.isGenerated,
                     patchBodyOnly = false,
                     shouldStop = { parentJob?.isActive == false },
+                    previousPath = file.previousPath,
                 )
             }
             if (state is FileDiffState.Loaded && cacheKey != null) diffCache?.write(cacheKey, state)
+            if (state !is FileDiffState.Loaded) {
+                primaryErrorNote = (state as? FileDiffState.Unavailable)?.message ?: "PR diff stream unusable"
+            }
             state
         } catch (c: CancellationException) {
             throw c
         } catch (e: Exception) {
-            FileDiffState.Error(Redactor.redact(e.message ?: e.javaClass.simpleName ?: "Failed to load file diff"), retryable = true)
+            primaryErrorNote = Redactor.redact(e.message ?: e.javaClass.simpleName ?: "PR diff request failed")
+            null
+        }
+
+        if (primaryResult is FileDiffState.Loaded ||
+            (primaryResult is FileDiffState.Unavailable && primaryResult.reason == DiffUnavailableReason.BINARY)
+        ) {
+            return primaryResult
+        }
+
+        // Fallback: commit revspec on Bitbucket's /diff/{spec}.
+        // IMPORTANT Bitbucket revspec order: FIRST = source (changes to preview), SECOND = target to compare against
+        // (opposite of git diff), and topic=true for three-dot (merge-base) semantics.
+        val targetRef = pr.targetSha?.takeIf { it.isNotBlank() } ?: pr.targetBranch
+        val sourceRef = pr.sourceSha?.takeIf { it.isNotBlank() } ?: pr.sourceBranch
+        val spec = "$sourceRef..$targetRef"
+        return try {
+            val state = streamProviderBody(providerHint = "bitbucket", openCall = {
+                api.getPathDiff(ws, slug, spec, file.path, topic = true, binary = true)
+            }) { stream ->
+                DiffEngine.parseFilePatch(
+                    input = stream,
+                    targetPath = file.path,
+                    config = config,
+                    sessionBudget = sessionBudget,
+                    fileKnownGenerated = file.isGenerated,
+                    patchBodyOnly = false,
+                    shouldStop = { parentJob?.isActive == false },
+                    previousPath = file.previousPath,
+                )
+            }
+            if (state is FileDiffState.Loaded && cacheKey != null) diffCache?.write(cacheKey, state)
+            if (state is FileDiffState.Unavailable && state.reason == DiffUnavailableReason.NOT_FOUND) {
+                state.copy(
+                    message = state.message +
+                        " Checked PR diff and merge-base diff ($spec)." +
+                        (primaryErrorNote?.let { " PR diff result: $it" } ?: ""),
+                )
+            } else {
+                state
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: Exception) {
+            val detail = Redactor.redact(e.message ?: e.javaClass.simpleName ?: "Failed to load file diff")
+            val combined = if (primaryErrorNote != null) "$detail (PR diff also failed: $primaryErrorNote)" else detail
+            FileDiffState.Error(combined, retryable = true)
         }
     }
 
@@ -611,7 +661,8 @@ class BitbucketProvider(
         }
         val targetSha = targetBranchDto.target?.hash.orEmpty()
         val sourceSha = sourceBranchDto.target?.hash.orEmpty()
-        val spec = "$targetSha..$sourceSha"
+        // Bitbucket revspec order is <source>..<target> (first commit holds the changes to preview), with topic=true.
+        val spec = "$sourceSha..$targetSha"
 
         val files = mutableListOf<ChangedFile>()
         var diffstatNext: String? = null

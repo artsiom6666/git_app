@@ -175,12 +175,23 @@ interface BitbucketApi {
     ): Response<BbPaginated<BbDiffstat>>
 
     @Streaming
+    @GET("repositories/{workspace}/{repoSlug}/pullrequests/{id}/diff")
+    suspend fun getPullPathDiff(
+        @Path("workspace") workspace: String,
+        @Path("repoSlug") repoSlug: String,
+        @Path("id") id: Long,
+        @Query("path") path: String,
+        @Query("binary") binary: Boolean = true,
+    ): Response<ResponseBody>
+
+    @Streaming
     @GET("repositories/{workspace}/{repoSlug}/diff/{spec}")
     suspend fun getPathDiff(
         @Path("workspace") workspace: String,
         @Path("repoSlug") repoSlug: String,
-        @Path(value = "spec", encoded = true) spec: String,
+        @Path("spec") spec: String,
         @Query("path") path: String,
+        @Query("topic") topic: Boolean = true,
         @Query("binary") binary: Boolean = true,
     ): Response<ResponseBody>
 
@@ -223,7 +234,7 @@ interface BitbucketApi {
     suspend fun compareDiffstat(
         @Path("workspace") workspace: String,
         @Path("repoSlug") repoSlug: String,
-        @Path(value = "spec", encoded = true) spec: String,
+        @Path("spec") spec: String,
         @Query("topic") topic: Boolean = true,
         @Query("pagelen") pagelen: Int = 100,
         @Query("page") page: Int = 1,
