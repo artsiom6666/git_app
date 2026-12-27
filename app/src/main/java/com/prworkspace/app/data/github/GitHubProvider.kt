@@ -201,68 +201,299 @@ class GitHubProvider(
         return listAuthoredViaRest(cursor, pageSize)
     }
 
-    /**
-     * Open PRs across all repositories authorized for this token.
-     * Uses REST `/user/repos` (same source as the Create PR repo picker) and paginates each repository's
-     * `/pulls?state=open` (per_page=100, up to 10 pages = 1000 PRs per repo per page) so large repos aren't cut off.
-     * One cursor step = one repository page (up to 100 repos), encoded as the next page number string.
-     */
-    override suspend fun listAllOpenPullRequests(cursor: String?, pageSize: Int): PageResult<PullRequestSummary> {
-        if (cursor == "DONE") return PageResult(emptyList(), hasNext = false, nextCursor = null)
-        val page = (cursor?.trim()?.toIntOrNull() ?: 1).coerceAtLeast(1)
+    private data class AllOpenCursor(
+        val b: Int,
+        val after: String?,
+        val sp: Int,
+        val rp: Int,
+    )
+
+    private fun parseAllOpenCursor(raw: String?): AllOpenCursor {
+        val fallback = AllOpenCursor(0, null, 1, 1)
+        if (raw.isNullOrBlank() || raw == "DONE") return fallback
+        return runCatching {
+            val obj = AppJson.parseToJsonElement(raw).asObj() ?: return fallback
+            if ("b" !in obj && "rp" !in obj) return fallback
+            AllOpenCursor(
+                b = obj["b"]?.int(0) ?: 0,
+                after = obj["after"]?.strOrNull()?.takeIf { it.isNotBlank() },
+                sp = obj["sp"]?.int(1) ?: 1,
+                rp = obj["rp"]?.int(1) ?: 1,
+            )
+        }.getOrDefault(fallback)
+    }
+
+    private fun encodeAllOpenCursor(c: AllOpenCursor): String = buildJsonObject {
+        put("b", c.b)
+        if (c.after != null) put("after", c.after)
+        put("sp", c.sp)
+        put("rp", c.rp)
+    }.toString()
+
+    private data class TimedRepos(val at: Long, val repos: List<GhRepo>)
+
+    private val allOpenRepoPagesCache = java.util.concurrent.ConcurrentHashMap<Int, TimedRepos>()
+
+    private suspend fun getCachedUserReposPage(page: Int): List<GhRepo> {
+        val now = System.currentTimeMillis()
+        allOpenRepoPagesCache[page]?.let { cached ->
+            if (now - cached.at < 60_000L) return cached.repos
+        }
         val repos = executeProviderCall(providerHint = "github") {
             api.listUserRepos(perPage = 100, page = page)
         }
-        if (repos.isEmpty()) return PageResult(emptyList(), hasNext = false, nextCursor = null)
+        allOpenRepoPagesCache[page] = TimedRepos(now, repos)
+        return repos
+    }
 
-        val activeRepos = repos.filter { !it.archived }
-        val collected = java.util.concurrent.ConcurrentHashMap<String, PullRequestSummary>()
-        val failedRepos = java.util.concurrent.atomic.AtomicInteger(0)
-        val firstError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+    @Volatile
+    private var allOpenSearchQueriesCache: List<String>? = null
 
-        coroutineScope {
-            val sem = Semaphore(6)
-            activeRepos.map { repoDto ->
-                async {
-                    sem.withPermit {
-                        val fullName = repoDto.fullName
-                        val ownerLogin = repoDto.owner?.login?.ifBlank { null } ?: fullName.substringBefore('/')
-                        try {
-                            var prPage = 1
-                            while (prPage <= 10) {
-                                val prDtos = executeProviderCall(providerHint = "github", maxAttempts = 2) {
-                                    api.listRepoPulls(ownerLogin, repoDto.name, state = "open", perPage = 100, page = prPage)
-                                }
-                                for (dto in prDtos) {
-                                    val pr = mapGhPull(dto, fullName, emptyList(), null, reviewStatesLoaded = false)
-                                    if (pr.state == PrState.OPEN) {
-                                        collected["${pr.repositoryId}:${pr.id}"] = pr.copy(reviewStatesLoaded = false)
-                                    }
-                                }
-                                if (prDtos.size < 100) break
-                                prPage++
-                            }
-                        } catch (c: CancellationException) {
-                            throw c
-                        } catch (e: Throwable) {
-                            failedRepos.incrementAndGet()
-                            firstError.compareAndSet(null, e)
-                        }
+    /**
+     * Candidate owners for Search-based open PR discovery. Uses `user:` OR qualifiers which GitHub Search
+     * applies across repositories owned by those users/orgs **that the token can actually see** (repos not
+     * visible to a fine-grained PAT are silently skipped by Search rather than returning 403/404 on /pulls).
+     */
+    private suspend fun buildAllOpenSearchQueries(): List<String> {
+        allOpenSearchQueriesCache?.let { return it }
+        val owners = LinkedHashSet<String>()
+        fun addOwner(raw: String?) {
+            val o = raw?.trim().orEmpty()
+            if (o.matches(Regex("^[A-Za-z0-9-]{1,39}$")) && !o.startsWith("-")) {
+                if (owners.none { it.equals(o, ignoreCase = true) }) owners.add(o)
+            }
+        }
+
+        try {
+            addOwner(executeProviderCall(providerHint = "github") { api.currentUser() }.login)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+        }
+
+        try {
+            executeProviderCall(providerHint = "github") { api.listUserOrgs(perPage = 100, page = 1) }.forEach { addOwner(it.login) }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+            // /user/orgs needs Members org permission on some fine-grained PATs — optional source.
+        }
+
+        for (p in 1..3) {
+            try {
+                val repos = getCachedUserReposPage(p)
+                repos.forEach { r -> addOwner(r.owner?.login?.takeIf { it.isNotBlank() } ?: r.fullName.substringBefore('/')) }
+                if (repos.size < 100) break
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Exception) {
+                break
+            }
+        }
+
+        addOwner(workspace.providerOwnerOrWorkspace)
+
+        val prefix = "is:pr is:open"
+        val batches = mutableListOf<String>()
+        var current = StringBuilder(prefix)
+        for (o in owners) {
+            val token = " user:$o"
+            if (current.length + token.length > 1200 && current.length > prefix.length) {
+                batches.add(current.toString())
+                current = StringBuilder(prefix)
+            }
+            current.append(token)
+        }
+        if (current.length > prefix.length) batches.add(current.toString())
+        allOpenSearchQueriesCache = batches
+        return batches
+    }
+
+    private suspend fun searchAllOpenViaRest(q: String, page: Int): PageResult<PullRequestSummary> {
+        val res = executeProviderCall(providerHint = "github") {
+            api.searchIssues(q, perPage = 50, page = page)
+        }
+        val items = res.items.mapNotNull { item ->
+            val full = item.repositoryUrl?.substringAfter("/repos/")?.takeIf { it.contains('/') }
+                ?: item.htmlUrl.removePrefix("https://github.com/").substringBefore("/pull/").takeIf { it.contains('/') }
+                ?: return@mapNotNull null
+            val st = if (item.state.equals("open", true)) PrState.OPEN else PrState.CLOSED
+            PullRequestSummary(
+                id = item.number.toString(),
+                repositoryId = full,
+                repositoryFullName = full,
+                number = item.number,
+                title = item.title,
+                authorId = item.user?.id?.toString() ?: "",
+                authorLogin = item.user?.login.orEmpty(),
+                authorAvatarUrl = item.user?.avatarUrl,
+                sourceBranch = "",
+                targetBranch = "",
+                state = st,
+                isDraft = item.draft,
+                createdAt = parseIso8601ToEpochMillis(item.createdAt),
+                updatedAt = parseIso8601ToEpochMillis(item.updatedAt),
+                htmlUrl = item.htmlUrl,
+                assigneeIds = item.assignees.map { it.id.toString() },
+                reviewStatesLoaded = false,
+            )
+        }
+        val hasNext = page * 50 < minOf(res.totalCount, 1000) && res.items.size >= 50
+        return PageResult(items, hasNext = hasNext, nextCursor = if (hasNext) (page + 1).toString() else null)
+    }
+
+    /**
+     * Open PRs across all repositories visible to this token.
+     * Combines TWO complementary tracks per cursor step so fine-grained PATs / org-scoped tokens are covered:
+     *  1. GitHub Search (`is:pr is:open user:<owner1> user:<owner2> ...` OR qualifiers) — same Search API that
+     *     powers working authored/assigned discovery, scoped server-side by GitHub to token-visible repos.
+     *  2. REST `/user/repos` repositories with full `/pulls?state=open` pagination (per_page=100, up to 1000 PRs/repo)
+     *     for immediate non-index-lagged results on repos where `/pulls` is permitted.
+     * Tracks advance independently and both positions are saved in the JSON `nextCursor`. Partial per-repo failures
+     * never wipe out Search results; hard failures surface when no results could be obtained from either track.
+     */
+    override suspend fun listAllOpenPullRequests(cursor: String?, pageSize: Int): PageResult<PullRequestSummary> {
+        if (cursor == "DONE") return PageResult(emptyList(), hasNext = false, nextCursor = null)
+        val state = parseAllOpenCursor(cursor)
+        val searchQueries = buildAllOpenSearchQueries()
+
+        val searchItems = mutableListOf<PullRequestSummary>()
+        var searchFailure: String? = null
+        var nextB = state.b
+        var nextAfter = state.after
+        var nextSp = state.sp
+        var nextRp = state.rp
+
+        if (nextB in searchQueries.indices) {
+            val q = searchQueries[nextB]
+            try {
+                var usedGraphQl = false
+                val pageResult: PageResult<PullRequestSummary> = if (useGraphQl) {
+                    try {
+                        val p = searchGraphQlPrs(q, nextAfter, 50).let { it.copy(items = it.items.map { pr -> pr.copy(reviewStatesLoaded = false) }) }
+                        usedGraphQl = true
+                        p
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (e: ProviderException) {
+                        if (!shouldFallbackFromGraphQl(e)) throw e
+                        searchAllOpenViaRest(q, nextSp)
+                    } catch (_: Exception) {
+                        searchAllOpenViaRest(q, nextSp)
                     }
+                } else {
+                    searchAllOpenViaRest(q, nextSp)
                 }
-            }.awaitAll()
+                for (pr in pageResult.items) {
+                    if (pr.state == PrState.OPEN) searchItems.add(pr.copy(reviewStatesLoaded = false))
+                }
+                if (pageResult.hasNext) {
+                    if (usedGraphQl) {
+                        nextAfter = pageResult.nextCursor?.takeIf { it != "DONE" }
+                    } else {
+                        nextSp += 1
+                    }
+                } else {
+                    nextB += 1
+                    nextAfter = null
+                    nextSp = 1
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                searchFailure = e.message ?: e.javaClass.simpleName
+                nextB += 1
+                nextAfter = null
+                nextSp = 1
+            }
         }
 
-        if (activeRepos.isNotEmpty() && failedRepos.get() == activeRepos.size) {
-            throw (firstError.get() ?: ProviderException.OfflineException("Failed to load open PRs from repositories"))
+        val repoItems = java.util.concurrent.ConcurrentHashMap<String, PullRequestSummary>()
+        var repoFailure: Throwable? = null
+        var repoAllPullsFailed = false
+
+        if (nextRp > 0) {
+            try {
+                val repos = getCachedUserReposPage(nextRp)
+                val activeRepos = repos.filter { !it.archived }
+                val failedRepos = java.util.concurrent.atomic.AtomicInteger(0)
+                val firstRepoErr = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+
+                coroutineScope {
+                    val sem = Semaphore(6)
+                    activeRepos.map { repoDto ->
+                        async {
+                            sem.withPermit {
+                                val fullName = repoDto.fullName
+                                val ownerLogin = repoDto.owner?.login?.ifBlank { null } ?: fullName.substringBefore('/')
+                                try {
+                                    var prPage = 1
+                                    while (prPage <= 10) {
+                                        val prDtos = executeProviderCall(providerHint = "github", maxAttempts = 2) {
+                                            api.listRepoPulls(ownerLogin, repoDto.name, state = "open", perPage = 100, page = prPage)
+                                        }
+                                        for (dto in prDtos) {
+                                            val pr = mapGhPull(dto, fullName, emptyList(), null, reviewStatesLoaded = false)
+                                            if (pr.state == PrState.OPEN) {
+                                                repoItems["${pr.repositoryId}:${pr.id}"] = pr.copy(reviewStatesLoaded = false)
+                                            }
+                                        }
+                                        if (prDtos.size < 100) break
+                                        prPage++
+                                    }
+                                } catch (c: CancellationException) {
+                                    throw c
+                                } catch (e: Throwable) {
+                                    failedRepos.incrementAndGet()
+                                    firstRepoErr.compareAndSet(null, e)
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+                if (activeRepos.isNotEmpty() && failedRepos.get() == activeRepos.size) {
+                    repoAllPullsFailed = true
+                    repoFailure = firstRepoErr.get()
+                }
+                nextRp = if (repos.size >= 100) nextRp + 1 else -1
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                repoFailure = e
+            }
         }
 
-        val hasNext = repos.size >= 100
-        val items = collected.values.sortedWith(compareByDescending<PullRequestSummary> { it.updatedAt }.thenByDescending { it.number })
+        val combined = LinkedHashMap<String, PullRequestSummary>()
+        for (pr in repoItems.values) combined["${pr.repositoryId}:${pr.id}"] = pr
+        for (pr in searchItems) {
+            val key = "${pr.repositoryId}:${pr.id}"
+            combined[key] = if (combined.containsKey(key)) {
+                com.prworkspace.app.domain.pr.PrSummaryMerger.mergeWithCache(pr, combined[key])
+            } else pr
+        }
+        val items = combined.values.sortedWith(compareByDescending<PullRequestSummary> { it.updatedAt }.thenByDescending { it.number })
+
+        val searchDone = nextB >= searchQueries.size
+        val repoDone = nextRp < 0
+        val hasNext = !(searchDone && repoDone)
+
+        if (items.isEmpty()) {
+            val repoErrMsg = repoFailure?.let { it.message ?: it.javaClass.simpleName }
+            if (searchFailure != null && repoErrMsg != null) {
+                throw IllegalStateException("All open PRs discovery failed. Search: $searchFailure. Repos: $repoErrMsg")
+            }
+            if (searchFailure == null && repoFailure != null && state.rp > 0 && nextRp == state.rp) {
+                throw IllegalStateException("Could not list token repositories to load All open PRs: $repoErrMsg")
+            }
+            if (searchFailure != null && repoAllPullsFailed) {
+                throw IllegalStateException("All open PRs discovery failed. Search: $searchFailure. Repos: $repoErrMsg")
+            }
+        }
+
         return PageResult(
             items = items,
             hasNext = hasNext,
-            nextCursor = if (hasNext) (page + 1).toString() else null,
+            nextCursor = if (hasNext) encodeAllOpenCursor(AllOpenCursor(nextB, nextAfter, nextSp, nextRp)) else "DONE",
         )
     }
 

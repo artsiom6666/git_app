@@ -17,6 +17,12 @@ interface GitHubApi {
     @GET("user")
     suspend fun currentUser(): Response<GhUser>
 
+    @GET("user/orgs")
+    suspend fun listUserOrgs(
+        @Query("per_page") perPage: Int = 100,
+        @Query("page") page: Int = 1,
+    ): Response<List<GhOrg>>
+
     @GET("user/repos")
     suspend fun listUserRepos(
         @Query("per_page") perPage: Int = 50,

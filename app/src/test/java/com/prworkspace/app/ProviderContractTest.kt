@@ -21,6 +21,9 @@ import com.prworkspace.app.data.remote.ProviderHosts
 import com.prworkspace.app.data.remote.SafeAuthInterceptor
 import com.prworkspace.app.data.remote.retrofitConverterFactory
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonObject
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -433,67 +436,6 @@ class ProviderContractTest {
     }
 
     @Test
-    fun `github listAllOpenPullRequests uses token user-repos not GraphQL viewer repos`() = runBlocking {
-        MockWebServer().use { server ->
-            // useGraphQl = true must NOT make listAllOpenPullRequests depend on viewer.repositories.
-            val provider = ghSetup(server, useGraphQl = true)
-            server.enqueue(MockResponse().setBody("""
-                [
-                  {"id":1,"name":"alpha","full_name":"FinOrg/alpha","owner":{"id":77,"login":"FinOrg"},"archived":false},
-                  {"id":2,"name":"beta","full_name":"me/beta","owner":{"id":5,"login":"me"},"archived":false},
-                  {"id":3,"name":"arch","full_name":"FinOrg/arch","owner":{"id":77,"login":"FinOrg"},"archived":true}
-                ]
-            """.trimIndent()))
-            // Repo alpha has 2 open PRs by other people; repo beta has 0 open PRs.
-            server.enqueue(MockResponse().setBody("""
-                [
-                  {"id":201,"number":7,"title":"Colleague feature A","state":"open","user":{"id":11,"login":"colleague1"},"head":{"ref":"feat/a","sha":"h1"},"base":{"ref":"main","sha":"m1","repo":{"id":1,"name":"alpha","full_name":"FinOrg/alpha"}},"html_url":"https://github.com/FinOrg/alpha/pull/7","created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-26T10:00:00Z"},
-                  {"id":202,"number":8,"title":"Colleague feature B","state":"open","user":{"id":12,"login":"colleague2"},"head":{"ref":"feat/b","sha":"h2"},"base":{"ref":"main","sha":"m1","repo":{"id":1,"name":"alpha","full_name":"FinOrg/alpha"}},"html_url":"https://github.com/FinOrg/alpha/pull/8","created_at":"2026-12-21T10:00:00Z","updated_at":"2026-12-26T11:00:00Z"}
-                ]
-            """.trimIndent()))
-            server.enqueue(MockResponse().setBody("[]"))
-
-            val page = provider.listAllOpenPullRequests(null, 50)
-            assertEquals(setOf(7L, 8L), page.items.map { it.number }.toSet())
-            assertTrue(page.items.all { it.repositoryFullName == "FinOrg/alpha" && it.state == com.prworkspace.app.core.model.PrState.OPEN })
-            assertTrue(page.items.all { !it.reviewStatesLoaded })
-            assertFalse(page.hasNext)
-
-            assertEquals(3, server.requestCount)
-            val paths = listOf(
-                server.takeRequest().requestUrl!!.encodedPath,
-                server.takeRequest().requestUrl!!.encodedPath,
-                server.takeRequest().requestUrl!!.encodedPath,
-            )
-            assertTrue("/user/repos" in paths)
-            assertTrue("/repos/FinOrg/alpha/pulls" in paths)
-            assertTrue("/repos/me/beta/pulls" in paths)
-            assertFalse("/graphql" in paths)
-        }
-    }
-
-    @Test
-    fun `github listAllOpenPullRequests resumes from repo page cursor`() = runBlocking {
-        MockWebServer().use { server ->
-            val provider = ghSetup(server, useGraphQl = true)
-            val reposJson = (10..12).joinToString(",", "[", "]") { i ->
-                """{"id":${i + 1},"name":"r$i","full_name":"me/r$i","owner":{"id":1,"login":"me"},"archived":false}"""
-            }
-            server.enqueue(MockResponse().setBody(reposJson))
-            repeat(3) { server.enqueue(MockResponse().setBody("[]")) }
-
-            val page2 = provider.listAllOpenPullRequests("2", 50)
-            assertFalse(page2.hasNext)
-
-            val repoListReq = server.takeRequest()
-            assertEquals("2", repoListReq.requestUrl!!.queryParameter("page"))
-            assertEquals("100", repoListReq.requestUrl!!.queryParameter("per_page"))
-            val pullPaths = (0 until 3).map { server.takeRequest().requestUrl!!.encodedPath }.toSet()
-            assertEquals(setOf("/repos/me/r10/pulls", "/repos/me/r11/pulls", "/repos/me/r12/pulls"), pullPaths)
-        }
-    }
-
-    @Test
     fun `bitbucket listAllOpenPullRequests uses pagelen 50 and loads all PR pages per repo`() = runBlocking {
         MockWebServer().use { server ->
             val (provider, _) = bbSetup(server)
@@ -539,23 +481,114 @@ class ProviderContractTest {
         }
     }
 
-    @Test
-    fun `github listAllOpenPullRequests paginates repos with more than 100 open PRs`() = runBlocking {
-        MockWebServer().use { server ->
-            val provider = ghSetup(server, useGraphQl = true)
-            server.enqueue(MockResponse().setBody("""[{"id":1,"name":"big","full_name":"org/big","owner":{"id":1,"login":"org"},"archived":false}]"""))
-            val p1 = (1..100).joinToString(",", "[", "]") { i ->
-                """{"id":$i,"number":$i,"title":"PR $i","state":"open","user":{"id":$i,"login":"u$i"},"head":{"ref":"f$i","sha":"h$i"},"base":{"ref":"main","sha":"m","repo":{"id":1,"name":"big","full_name":"org/big"}}}"""
-            }
-            val p2 = (101..120).joinToString(",", "[", "]") { i ->
-                """{"id":$i,"number":$i,"title":"PR $i","state":"open","user":{"id":$i,"login":"u$i"},"head":{"ref":"f$i","sha":"h$i"},"base":{"ref":"main","sha":"m","repo":{"id":1,"name":"big","full_name":"org/big"}}}"""
-            }
-            server.enqueue(MockResponse().setBody(p1))
-            server.enqueue(MockResponse().setBody(p2))
+    private fun gqlSearchBody(numbers: List<Long>, hasNext: Boolean, endCursor: String, repo: String = "FinOrg/repo1"): String {
+        val nodes = numbers.joinToString(",", "[", "]") { n ->
+            """{"number":$n,"title":"Open PR $n","body":null,"isDraft":false,"state":"OPEN","createdAt":"2026-12-20T10:00:00Z","updatedAt":"2026-12-26T10:00:00Z","url":"https://github.com/$repo/pull/$n","headRefName":"feat$n","baseRefName":"main","headRefOid":"h$n","baseRefOid":"b1","author":{"login":"colleague$n","databaseId":$n},"repository":{"nameWithOwner":"$repo"},"assignees":{"nodes":[]},"reviewRequests":{"nodes":[]},"reviews":{"nodes":[]}}"""
+        }
+        val pageInfo = """{"hasNextPage":$hasNext,"endCursor":"$endCursor"}"""
+        return """{"data":{"search":{"issueCount":${numbers.size},"pageInfo":$pageInfo,"nodes":$nodes}}}"""
+    }
 
-            val result = provider.listAllOpenPullRequests(null, 50)
-            assertEquals(120, result.items.size)
-            assertEquals(3, server.requestCount) // 1 repo list + exactly 2 pull pages (no page 3)
+    @Test
+    fun `github listAllOpenPullRequests finds PRs via owner search when per-repo pulls return 404`() = runBlocking {
+        MockWebServer().use { server ->
+            val bodies = java.util.Collections.synchronizedList(mutableListOf<String>())
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    val path = request.requestUrl!!.encodedPath
+                    return when {
+                        path == "/user" -> MockResponse().setBody("""{"id":5,"login":"me"}""")
+                        path == "/user/orgs" -> MockResponse().setBody("""[{"login":"FinOrg"}]""")
+                        path == "/user/repos" -> MockResponse().setBody("""[{"id":1,"name":"repo1","full_name":"FinOrg/repo1","owner":{"id":77,"login":"FinOrg"},"archived":false}]""")
+                        path == "/graphql" -> {
+                            bodies.add(request.body.readUtf8())
+                            MockResponse().setBody(gqlSearchBody(listOf(7L, 8L), hasNext = false, endCursor = "cEnd"))
+                        }
+                        path.endsWith("/pulls") -> MockResponse().setResponseCode(404).setBody("""{"message":"Not Found"}""")
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            val provider = ghSetup(server, useGraphQl = true)
+            val page = provider.listAllOpenPullRequests(null, 50)
+            assertEquals(setOf(7L, 8L), page.items.map { it.number }.toSet())
+            assertFalse(page.hasNext)
+            assertTrue(page.items.all { !it.reviewStatesLoaded && it.repositoryFullName == "FinOrg/repo1" })
+            assertTrue(bodies.isNotEmpty())
+            val parsed = bodies.map { com.prworkspace.app.data.remote.AppJson.parseToJsonElement(it).jsonObject }
+            val queryTexts = parsed.map { it["query"]!!.jsonPrimitive.content }
+            assertTrue(queryTexts.isNotEmpty())
+            assertTrue(queryTexts.none { Regex("""\bviewer\b""").containsMatchIn(it) })
+            val qVars = parsed.mapNotNull { (it["variables"] as? JsonObject)?.get("q")?.jsonPrimitive?.content }
+            assertTrue(qVars.any { it.contains("user:FinOrg") })
+        }
+    }
+
+    @Test
+    fun `github listAllOpenPullRequests paginates search cursor without rescanning completed repo track`() = runBlocking {
+        MockWebServer().use { server ->
+            val repoListCalls = java.util.concurrent.atomic.AtomicInteger(0)
+            val gqlCalls = java.util.Collections.synchronizedList(mutableListOf<String>())
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    val path = request.requestUrl!!.encodedPath
+                    return when {
+                        path == "/user" -> MockResponse().setBody("""{"id":5,"login":"me"}""")
+                        path == "/user/orgs" -> MockResponse().setBody("[]")
+                        path == "/user/repos" -> {
+                            repoListCalls.incrementAndGet()
+                            MockResponse().setBody("""[{"id":1,"name":"repo1","full_name":"me/repo1","owner":{"id":5,"login":"me"},"archived":false}]""")
+                        }
+                        path == "/graphql" -> {
+                            val body = request.body.readUtf8()
+                            gqlCalls.add(body)
+                            if (body.contains("c1")) {
+                                MockResponse().setBody(gqlSearchBody(listOf(2L), hasNext = false, endCursor = "c2", repo = "me/repo1"))
+                            } else {
+                                MockResponse().setBody(gqlSearchBody(listOf(1L), hasNext = true, endCursor = "c1", repo = "me/repo1"))
+                            }
+                        }
+                        path.endsWith("/pulls") -> MockResponse().setBody("[]")
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            val provider = ghSetup(server, useGraphQl = true)
+            val p1 = provider.listAllOpenPullRequests(null, 50)
+            assertEquals(listOf(1L), p1.items.map { it.number })
+            assertTrue(p1.hasNext)
+            assertTrue(p1.nextCursor!!.contains("c1"))
+
+            val p2 = provider.listAllOpenPullRequests(p1.nextCursor, 50)
+            assertEquals(listOf(2L), p2.items.map { it.number })
+            assertFalse(p2.hasNext)
+
+            assertEquals(2, gqlCalls.size)
+            assertEquals(1, repoListCalls.get()) // repo track finished after page 1 (<100 repos) and was NOT re-scanned
+        }
+    }
+
+    @Test
+    fun `github listAllOpenPullRequests uses REST search when GraphQL disabled even if user-repos empty`() = runBlocking {
+        MockWebServer().use { server ->
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    val path = request.requestUrl!!.encodedPath
+                    return when {
+                        path == "/user" -> MockResponse().setBody("""{"id":5,"login":"me"}""")
+                        path == "/user/orgs" -> MockResponse().setBody("""[{"login":"OrgA"}]""")
+                        path == "/user/repos" -> MockResponse().setBody("[]")
+                        path == "/search/issues" -> MockResponse().setBody("""{"total_count":1,"incomplete_results":false,"items":[{"id":700,"number":12,"title":"Rest search PR","state":"open","user":{"id":88,"login":"zoe"},"repository_url":"https://api.github.com/repos/OrgA/app","html_url":"https://github.com/OrgA/app/pull/12","created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-26T10:00:00Z"}]}""")
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            val provider = ghSetup(server, useGraphQl = false)
+            val page = provider.listAllOpenPullRequests(null, 50)
+            assertEquals(1, page.items.size)
+            assertEquals(12L, page.items.first().number)
+            assertEquals("OrgA/app", page.items.first().repositoryFullName)
+            assertEquals("Rest search PR", page.items.first().title)
         }
     }
 
