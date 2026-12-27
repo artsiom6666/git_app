@@ -425,6 +425,7 @@ class ProviderContractTest {
                 val req = server.takeRequest()
                 seenPaths.add(req.path.orEmpty())
                 assertNull("No reviewer filter q expected: ${req.path}", req.requestUrl!!.queryParameter("q"))
+                assertEquals("50", req.requestUrl!!.queryParameter("pagelen"))
             }
             assertTrue(seenPaths.any { it.startsWith("/2.0/repositories/acme/r1/pullrequests") })
             assertTrue(seenPaths.any { it.startsWith("/2.0/repositories/acme/r2/pullrequests") })
@@ -472,37 +473,89 @@ class ProviderContractTest {
     }
 
     @Test
-    fun `github listAllOpenPullRequests resumes from repo cursor without re-fetching earlier repos`() = runBlocking {
+    fun `github listAllOpenPullRequests resumes from repo page cursor`() = runBlocking {
         MockWebServer().use { server ->
-            val provider = ghSetup(server, useGraphQl = false)
-            val reposJson = (0 until 15).joinToString(",", "[", "]") { i ->
+            val provider = ghSetup(server, useGraphQl = true)
+            val reposJson = (10..12).joinToString(",", "[", "]") { i ->
                 """{"id":${i + 1},"name":"r$i","full_name":"me/r$i","owner":{"id":1,"login":"me"},"archived":false}"""
             }
-            val prJson = """[{"id":500,"number":1,"title":"PR1","state":"open","user":{"id":9,"login":"bob"},"head":{"ref":"f","sha":"h"},"base":{"ref":"main","sha":"m","repo":{"id":1,"name":"r0","full_name":"me/r0"}},"html_url":"https://github.com/me/r0/pull/1","created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-26T10:00:00Z"}]"""
-
-            // Batch 1 (repos 0..9): first repo returns a PR so collected >= pageSize(1) -> stops after batch 1 with cursor 1:10.
             server.enqueue(MockResponse().setBody(reposJson))
-            server.enqueue(MockResponse().setBody(prJson))
-            repeat(9) { server.enqueue(MockResponse().setBody("[]")) }
+            repeat(3) { server.enqueue(MockResponse().setBody("[]")) }
 
-            val page1 = provider.listAllOpenPullRequests(null, 1)
-            assertTrue(page1.hasNext)
-            assertEquals("REST:1:10", page1.nextCursor)
-
-            // Page 2 starting at cursor 1:10: re-reads page 1 repo list then scans only repos 10..14 (5 repos).
-            server.enqueue(MockResponse().setBody(reposJson))
-            repeat(5) { server.enqueue(MockResponse().setBody("[]")) }
-
-            val page2 = provider.listAllOpenPullRequests(page1.nextCursor, 50)
+            val page2 = provider.listAllOpenPullRequests("2", 50)
             assertFalse(page2.hasNext)
 
-            val prPaths = (1..17).map { i ->
-                val r = server.takeRequest()
-                r.requestUrl!!.encodedPath
-            }.filter { it.endsWith("/pulls") }
-            assertEquals(15, prPaths.size)
-            assertEquals(1, prPaths.count { it == "/repos/me/r0/pulls" })
-            assertTrue(prPaths.contains("/repos/me/r14/pulls"))
+            val repoListReq = server.takeRequest()
+            assertEquals("2", repoListReq.requestUrl!!.queryParameter("page"))
+            assertEquals("100", repoListReq.requestUrl!!.queryParameter("per_page"))
+            val pullPaths = (0 until 3).map { server.takeRequest().requestUrl!!.encodedPath }.toSet()
+            assertEquals(setOf("/repos/me/r10/pulls", "/repos/me/r11/pulls", "/repos/me/r12/pulls"), pullPaths)
+        }
+    }
+
+    @Test
+    fun `bitbucket listAllOpenPullRequests uses pagelen 50 and loads all PR pages per repo`() = runBlocking {
+        MockWebServer().use { server ->
+            val (provider, _) = bbSetup(server)
+            server.enqueue(MockResponse().setBody("{\"size\":1,\"page\":1,\"values\":[{\"name\":\"big\",\"slug\":\"big\",\"full_name\":\"acme/big\"}]}"))
+            val page1Prs = (1..50).joinToString(",", "[", "]") { i ->
+                """{"id":$i,"title":"PR $i","state":"OPEN","author":{"uuid":"{u$i}","display_name":"Dev$i"},"destination":{"repository":{"full_name":"acme/big"},"branch":{"name":"main"}}}"""
+            }
+            val page2Prs = (51..75).joinToString(",", "[", "]") { i ->
+                """{"id":$i,"title":"PR $i","state":"OPEN","author":{"uuid":"{u$i}","display_name":"Dev$i"},"destination":{"repository":{"full_name":"acme/big"},"branch":{"name":"main"}}}"""
+            }
+            server.enqueue(MockResponse().setBody("""{"size":75,"page":1,"pagelen":50,"next":"https://api.bitbucket.org/2.0/repositories/acme/big/pullrequests?page=2","values":$page1Prs}"""))
+            server.enqueue(MockResponse().setBody("""{"size":75,"page":2,"pagelen":50,"values":$page2Prs}"""))
+
+            val result = provider.listAllOpenPullRequests(null, 50)
+            assertEquals(75, result.items.size)
+            assertEquals(75, result.items.map { it.number }.toSet().size)
+            assertFalse(result.hasNext)
+
+            server.takeRequest() // listRepos
+            val r1 = server.takeRequest()
+            val r2 = server.takeRequest()
+            assertEquals("50", r1.requestUrl!!.queryParameter("pagelen"))
+            assertEquals("1", r1.requestUrl!!.queryParameter("page"))
+            assertEquals("50", r2.requestUrl!!.queryParameter("pagelen"))
+            assertEquals("2", r2.requestUrl!!.queryParameter("page"))
+        }
+    }
+
+    @Test
+    fun `bitbucket listAllOpenPullRequests throws when all repos fail instead of returning silent empty`() = runBlocking {
+        MockWebServer().use { server ->
+            val (provider, _) = bbSetup(server)
+            server.enqueue(MockResponse().setBody("{\"size\":1,\"values\":[{\"name\":\"r1\",\"slug\":\"r1\",\"full_name\":\"acme/r1\"}]}"))
+            server.enqueue(MockResponse().setResponseCode(400).setBody("{\"error\":{\"message\":\"Invalid pagelen\"}}"))
+
+            var thrown: Throwable? = null
+            try {
+                provider.listAllOpenPullRequests(null, 50)
+            } catch (e: Throwable) {
+                thrown = e
+            }
+            assertTrue("Expected exception when all repos failed, got silent success", thrown != null)
+        }
+    }
+
+    @Test
+    fun `github listAllOpenPullRequests paginates repos with more than 100 open PRs`() = runBlocking {
+        MockWebServer().use { server ->
+            val provider = ghSetup(server, useGraphQl = true)
+            server.enqueue(MockResponse().setBody("""[{"id":1,"name":"big","full_name":"org/big","owner":{"id":1,"login":"org"},"archived":false}]"""))
+            val p1 = (1..100).joinToString(",", "[", "]") { i ->
+                """{"id":$i,"number":$i,"title":"PR $i","state":"open","user":{"id":$i,"login":"u$i"},"head":{"ref":"f$i","sha":"h$i"},"base":{"ref":"main","sha":"m","repo":{"id":1,"name":"big","full_name":"org/big"}}}"""
+            }
+            val p2 = (101..120).joinToString(",", "[", "]") { i ->
+                """{"id":$i,"number":$i,"title":"PR $i","state":"open","user":{"id":$i,"login":"u$i"},"head":{"ref":"f$i","sha":"h$i"},"base":{"ref":"main","sha":"m","repo":{"id":1,"name":"big","full_name":"org/big"}}}"""
+            }
+            server.enqueue(MockResponse().setBody(p1))
+            server.enqueue(MockResponse().setBody(p2))
+
+            val result = provider.listAllOpenPullRequests(null, 50)
+            assertEquals(120, result.items.size)
+            assertEquals(3, server.requestCount) // 1 repo list + exactly 2 pull pages (no page 3)
         }
     }
 

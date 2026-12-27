@@ -257,82 +257,69 @@ class BitbucketProvider(
         }
     }
 
-    /** Open PRs across workspace repositories (not filtered by reviewer or author), scanned incrementally. */
+    /**
+     * Open PRs across workspace repositories (not filtered by reviewer or author).
+     * Bitbucket PR endpoints cap `pagelen` at 50 — passing 100 returns HTTP 400 "Invalid pagelen".
+     * Follows every page of `/pullrequests?state=OPEN` per repo so repos with >50 open PRs are fully loaded.
+     * One cursor step = one repository page (50 repos), encoded as the next page number string.
+     */
     override suspend fun listAllOpenPullRequests(cursor: String?, pageSize: Int): PageResult<PullRequestSummary> {
-        val cleanCursor = cursor?.takeIf { it.isNotBlank() && !it.startsWith("http") } ?: "1:0"
-        val parts = cleanCursor.split(':')
-        var repoPage = parts.getOrNull(0)?.toIntOrNull() ?: 1
-        var indexInPage = parts.getOrNull(1)?.toIntOrNull() ?: 0
-
-        val collected = LinkedHashMap<String, PullRequestSummary>()
-        var batchesScanned = 0
-        var moreReposExist = true
-
-        while (batchesScanned < 4 && (collected.size < pageSize || batchesScanned == 0)) {
-            val repoRes = executeProviderCall(providerHint = "bitbucket") {
-                api.listRepos(wsScope, pagelen = 50, page = repoPage)
-            }
-            val repos = repoRes.values
-            if (indexInPage >= repos.size) {
-                if (!repoRes.next.isNullOrBlank()) {
-                    repoPage += 1
-                    indexInPage = 0
-                    batchesScanned++
-                    continue
-                } else {
-                    moreReposExist = false
-                    break
-                }
-            }
-
-            val endExclusive = minOf(repos.size, indexInPage + 12)
-            val batchRepos = repos.subList(indexInPage, endExclusive)
-            val batchPrs = coroutineScope {
-                val sem = Semaphore(4)
-                batchRepos.map { repoDto ->
-                    async {
-                        sem.withPermit {
-                            val fullName = repoDto.fullName ?: "${wsScope}/${repoDto.slug ?: repoDto.name}"
-                            val (ws, slug) = repoParts(fullName)
-                            try {
-                                val res = executeProviderCall(providerHint = "bitbucket", maxAttempts = 2) {
-                                    api.listRepoPulls(ws, slug, states = listOf("OPEN"), pagelen = 100, page = 1, q = null)
-                                }
-                                res.values.map { mapBbPr(it).copy(reviewStatesLoaded = false) }
-                            } catch (c: CancellationException) {
-                                throw c
-                            } catch (_: Exception) {
-                                emptyList<PullRequestSummary>()
-                            }
-                        }
-                    }
-                }.awaitAll().flatten()
-            }
-            for (pr in batchPrs) {
-                if (pr.state == PrState.OPEN) collected["${pr.repositoryId}:${pr.id}"] = pr.copy(reviewStatesLoaded = false)
-            }
-
-            batchesScanned++
-            if (endExclusive < repos.size) {
-                indexInPage = endExclusive
-                moreReposExist = true
-            } else if (!repoRes.next.isNullOrBlank()) {
-                repoPage += 1
-                indexInPage = 0
-                moreReposExist = true
-            } else {
-                moreReposExist = false
-            }
-
-            if (collected.size >= pageSize) break
-            if (!moreReposExist) break
+        if (cursor == "DONE") return PageResult(emptyList(), hasNext = false, nextCursor = null)
+        val page = (cursor?.trim()?.toIntOrNull() ?: 1).coerceAtLeast(1)
+        val repoRes = executeProviderCall(providerHint = "bitbucket") {
+            api.listRepos(wsScope, pagelen = 50, page = page)
+        }
+        val repos = repoRes.values
+        if (repos.isEmpty()) {
+            val hasNextEmpty = !repoRes.next.isNullOrBlank()
+            return PageResult(emptyList(), hasNext = hasNextEmpty, nextCursor = if (hasNextEmpty) (page + 1).toString() else null)
         }
 
+        val collected = java.util.concurrent.ConcurrentHashMap<String, PullRequestSummary>()
+        val failedRepos = java.util.concurrent.atomic.AtomicInteger(0)
+        val firstError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+
+        coroutineScope {
+            val sem = Semaphore(4)
+            repos.map { repoDto ->
+                async {
+                    sem.withPermit {
+                        val fullName = repoDto.fullName ?: "${wsScope}/${repoDto.slug ?: repoDto.name}"
+                        val (ws, slug) = repoParts(fullName)
+                        try {
+                            var prPage = 1
+                            while (prPage <= 20) {
+                                val res = executeProviderCall(providerHint = "bitbucket", maxAttempts = 2) {
+                                    api.listRepoPulls(ws, slug, states = listOf("OPEN"), pagelen = 50, page = prPage, q = null)
+                                }
+                                for (dto in res.values) {
+                                    val pr = mapBbPr(dto).copy(reviewStatesLoaded = false)
+                                    if (pr.state == PrState.OPEN) collected["${pr.repositoryId}:${pr.id}"] = pr
+                                }
+                                if (res.next.isNullOrBlank() || res.values.isEmpty()) break
+                                prPage++
+                            }
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (e: Throwable) {
+                            failedRepos.incrementAndGet()
+                            firstError.compareAndSet(null, e)
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+
+        if (failedRepos.get() == repos.size) {
+            throw (firstError.get() ?: ProviderException.OfflineException("Failed to load open PRs from workspace repositories"))
+        }
+
+        val hasNext = !repoRes.next.isNullOrBlank()
         val items = collected.values.sortedWith(compareByDescending<PullRequestSummary> { it.updatedAt }.thenByDescending { it.number })
         return PageResult(
             items = items,
-            hasNext = moreReposExist,
-            nextCursor = if (moreReposExist) "$repoPage:$indexInPage" else null,
+            hasNext = hasNext,
+            nextCursor = if (hasNext) (page + 1).toString() else null,
         )
     }
 

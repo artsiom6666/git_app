@@ -98,7 +98,9 @@ class WorkspaceQueueViewModel @Inject constructor(
     fun refresh() {
         viewModelScope.launch {
             extras.value = extras.value.copy(isRefreshing = true)
-            val report = prRepository.syncWorkspace(workspaceId)
+            // Workspace screen syncs up to 3 repository pages (300 GitHub / 150 Bitbucket repos) for All open PRs;
+            // Room Flow emits results progressively as each page is cached.
+            val report = prRepository.syncWorkspace(workspaceId, maxAllOpenPages = 3)
             extras.value = extras.value.copy(
                 isRefreshing = false,
                 banner = if (report.queueErrors.isNotEmpty()) report.queueErrors.values.joinToString("\n") else null,
@@ -128,13 +130,22 @@ class WorkspaceQueueViewModel @Inject constructor(
         viewModelScope.launch {
             extras.value = extras.value.copy(isLoadingMore = true)
             var added = 0
-            added += prRepository.loadMoreQueue(workspaceId, "ASSIGNED").getOrDefault(0)
-            added += prRepository.loadMoreQueue(workspaceId, "AUTHORED").getOrDefault(0)
-            added += prRepository.loadMoreQueue(workspaceId, "ALL_OPEN").getOrDefault(0)
-            extras.value = extras.value.copy(
-                isLoadingMore = false,
-                banner = if (added == 0) "No additional pull requests found." else "Loaded $added more pull requests.",
-            )
+            // Scan up to 4 additional repository pages per tap until new PRs are found or queues are exhausted.
+            repeat(4) {
+                if (added > 0) return@repeat
+                added += prRepository.loadMoreQueue(workspaceId, "ASSIGNED").getOrDefault(0)
+                added += prRepository.loadMoreQueue(workspaceId, "AUTHORED").getOrDefault(0)
+                added += prRepository.loadMoreQueue(workspaceId, "ALL_OPEN").getOrDefault(0)
+            }
+            val moreAvailable = prRepository.hasMoreQueue(workspaceId, "ALL_OPEN") ||
+                prRepository.hasMoreQueue(workspaceId, "ASSIGNED") ||
+                prRepository.hasMoreQueue(workspaceId, "AUTHORED")
+            val message = when {
+                added > 0 -> "Loaded $added more pull requests."
+                moreAvailable -> "More repositories remain to scan — tap Load more to continue."
+                else -> "All repositories scanned — no additional pull requests found."
+            }
+            extras.value = extras.value.copy(isLoadingMore = false, banner = message)
         }
     }
 }
