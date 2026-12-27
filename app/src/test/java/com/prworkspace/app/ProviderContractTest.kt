@@ -432,70 +432,77 @@ class ProviderContractTest {
     }
 
     @Test
-    fun `github GraphQL listAllOpenPullRequests loads open PRs across visible repos`() = runBlocking {
+    fun `github listAllOpenPullRequests uses token user-repos not GraphQL viewer repos`() = runBlocking {
         MockWebServer().use { server ->
+            // useGraphQl = true must NOT make listAllOpenPullRequests depend on viewer.repositories.
             val provider = ghSetup(server, useGraphQl = true)
-            fun node(num: Int, title: String, repo: String) = """
-                {
-                  "number": $num, "title": "$title", "body": null, "isDraft": false, "state": "OPEN",
-                  "createdAt": "2026-12-20T10:00:00Z", "updatedAt": "2026-12-26T10:00:0${num % 10}Z",
-                  "url": "https://github.com/$repo/pull/$num",
-                  "headRefName": "feat$num", "baseRefName": "main", "headRefOid": "h$num", "baseRefOid": "b$num",
-                  "author": {"login": "alice", "databaseId": 11},
-                  "repository": {"nameWithOwner": "$repo"},
-                  "assignees": {"nodes": []}, "reviewRequests": {"nodes": []}
-                }
-            """.trimIndent()
-            val body1 = """
-            {"data":{"viewer":{"repositories":{"pageInfo":{"hasNextPage":true,"endCursor":"repoCursor2"},"nodes":[
-              {"nameWithOwner":"org/r1","isArchived":false,"pullRequests":{"nodes":[${node(201, "Org PR A", "org/r1")}]}},
-              {"nameWithOwner":"org/archived","isArchived":true,"pullRequests":{"nodes":[${node(999, "Should skip archived", "org/archived")}]}}
-            ]}}}}
-            """.trimIndent()
-            val body2 = """
-            {"data":{"viewer":{"repositories":{"pageInfo":{"hasNextPage":false,"endCursor":"repoCursor3"},"nodes":[
-              {"nameWithOwner":"org/r2","isArchived":false,"pullRequests":{"nodes":[${node(202, "Org PR B", "org/r2")}]}}
-            ]}}}}
-            """.trimIndent()
-            server.enqueue(MockResponse().setBody(body1))
-            server.enqueue(MockResponse().setBody(body2))
+            server.enqueue(MockResponse().setBody("""
+                [
+                  {"id":1,"name":"alpha","full_name":"FinOrg/alpha","owner":{"id":77,"login":"FinOrg"},"archived":false},
+                  {"id":2,"name":"beta","full_name":"me/beta","owner":{"id":5,"login":"me"},"archived":false},
+                  {"id":3,"name":"arch","full_name":"FinOrg/arch","owner":{"id":77,"login":"FinOrg"},"archived":true}
+                ]
+            """.trimIndent()))
+            // Repo alpha has 2 open PRs by other people; repo beta has 0 open PRs.
+            server.enqueue(MockResponse().setBody("""
+                [
+                  {"id":201,"number":7,"title":"Colleague feature A","state":"open","user":{"id":11,"login":"colleague1"},"head":{"ref":"feat/a","sha":"h1"},"base":{"ref":"main","sha":"m1","repo":{"id":1,"name":"alpha","full_name":"FinOrg/alpha"}},"html_url":"https://github.com/FinOrg/alpha/pull/7","created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-26T10:00:00Z"},
+                  {"id":202,"number":8,"title":"Colleague feature B","state":"open","user":{"id":12,"login":"colleague2"},"head":{"ref":"feat/b","sha":"h2"},"base":{"ref":"main","sha":"m1","repo":{"id":1,"name":"alpha","full_name":"FinOrg/alpha"}},"html_url":"https://github.com/FinOrg/alpha/pull/8","created_at":"2026-12-21T10:00:00Z","updated_at":"2026-12-26T11:00:00Z"}
+                ]
+            """.trimIndent()))
+            server.enqueue(MockResponse().setBody("[]"))
 
-            val page1 = provider.listAllOpenPullRequests(null, 50)
-            assertEquals(listOf(201L), page1.items.map { it.number })
-            assertFalse(page1.items.first().reviewStatesLoaded)
-            assertTrue(page1.hasNext)
-            assertEquals("GQL:repoCursor2", page1.nextCursor)
+            val page = provider.listAllOpenPullRequests(null, 50)
+            assertEquals(setOf(7L, 8L), page.items.map { it.number }.toSet())
+            assertTrue(page.items.all { it.repositoryFullName == "FinOrg/alpha" && it.state == com.prworkspace.app.core.model.PrState.OPEN })
+            assertTrue(page.items.all { !it.reviewStatesLoaded })
+            assertFalse(page.hasNext)
 
-            val page2 = provider.listAllOpenPullRequests(page1.nextCursor, 50)
-            assertEquals(listOf(202L), page2.items.map { it.number })
-            assertFalse(page2.hasNext)
-
-            val req1 = server.takeRequest()
-            assertEquals("/graphql", req1.path)
-            val req2Body = server.takeRequest().body.readUtf8()
-            assertTrue(req2Body.contains("repoCursor2"))
+            assertEquals(3, server.requestCount)
+            val paths = listOf(
+                server.takeRequest().requestUrl!!.encodedPath,
+                server.takeRequest().requestUrl!!.encodedPath,
+                server.takeRequest().requestUrl!!.encodedPath,
+            )
+            assertTrue("/user/repos" in paths)
+            assertTrue("/repos/FinOrg/alpha/pulls" in paths)
+            assertTrue("/repos/me/beta/pulls" in paths)
+            assertFalse("/graphql" in paths)
         }
     }
 
     @Test
-    fun `github REST listAllOpenPullRequests scans non-archived repos via listRepoPulls`() = runBlocking {
+    fun `github listAllOpenPullRequests resumes from repo cursor without re-fetching earlier repos`() = runBlocking {
         MockWebServer().use { server ->
             val provider = ghSetup(server, useGraphQl = false)
-            server.enqueue(MockResponse().setBody("[{\"id\":1,\"name\":\"r1\",\"full_name\":\"me/r1\",\"archived\":false},{\"id\":2,\"name\":\"arch\",\"full_name\":\"me/arch\",\"archived\":true}]"))
-            server.enqueue(MockResponse().setBody("[{\"id\":1001,\"number\":5,\"title\":\"Rest open PR\",\"state\":\"open\",\"user\":{\"id\":99,\"login\":\"bob\"},\"head\":{\"ref\":\"feat\",\"sha\":\"s1\"},\"base\":{\"ref\":\"main\",\"sha\":\"m1\",\"repo\":{\"id\":1,\"name\":\"r1\",\"full_name\":\"me/r1\"}},\"html_url\":\"https://github.com/me/r1/pull/5\",\"created_at\":\"2026-12-20T10:00:00Z\",\"updated_at\":\"2026-12-26T10:00:00Z\"}]"))
+            val reposJson = (0 until 15).joinToString(",", "[", "]") { i ->
+                """{"id":${i + 1},"name":"r$i","full_name":"me/r$i","owner":{"id":1,"login":"me"},"archived":false}"""
+            }
+            val prJson = """[{"id":500,"number":1,"title":"PR1","state":"open","user":{"id":9,"login":"bob"},"head":{"ref":"f","sha":"h"},"base":{"ref":"main","sha":"m","repo":{"id":1,"name":"r0","full_name":"me/r0"}},"html_url":"https://github.com/me/r0/pull/1","created_at":"2026-12-20T10:00:00Z","updated_at":"2026-12-26T10:00:00Z"}]"""
 
-            val page = provider.listAllOpenPullRequests(null, 50)
-            assertEquals(listOf(5L), page.items.map { it.number })
-            assertEquals("me/r1", page.items.first().repositoryFullName)
-            assertFalse(page.items.first().reviewStatesLoaded)
-            assertFalse(page.hasNext)
+            // Batch 1 (repos 0..9): first repo returns a PR so collected >= pageSize(1) -> stops after batch 1 with cursor 1:10.
+            server.enqueue(MockResponse().setBody(reposJson))
+            server.enqueue(MockResponse().setBody(prJson))
+            repeat(9) { server.enqueue(MockResponse().setBody("[]")) }
 
-            val repoListReq = server.takeRequest()
-            assertTrue(repoListReq.path!!.startsWith("/user/repos"))
-            val pullsReq = server.takeRequest()
-            assertEquals("/repos/me/r1/pulls", pullsReq.requestUrl!!.encodedPath)
-            assertEquals("open", pullsReq.requestUrl!!.queryParameter("state"))
-            assertEquals(2, server.requestCount) // archived repo skipped
+            val page1 = provider.listAllOpenPullRequests(null, 1)
+            assertTrue(page1.hasNext)
+            assertEquals("REST:1:10", page1.nextCursor)
+
+            // Page 2 starting at cursor 1:10: re-reads page 1 repo list then scans only repos 10..14 (5 repos).
+            server.enqueue(MockResponse().setBody(reposJson))
+            repeat(5) { server.enqueue(MockResponse().setBody("[]")) }
+
+            val page2 = provider.listAllOpenPullRequests(page1.nextCursor, 50)
+            assertFalse(page2.hasNext)
+
+            val prPaths = (1..17).map { i ->
+                val r = server.takeRequest()
+                r.requestUrl!!.encodedPath
+            }.filter { it.endsWith("/pulls") }
+            assertEquals(15, prPaths.size)
+            assertEquals(1, prPaths.count { it == "/repos/me/r0/pulls" })
+            assertTrue(prPaths.contains("/repos/me/r14/pulls"))
         }
     }
 
