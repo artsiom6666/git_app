@@ -291,25 +291,119 @@ class ProviderContractTest {
         assertTrue(BitbucketProvider.evaluateMergeTaskResponse(400, "{\"error\":{\"message\":\"queue left\"}}") is OperationState.RetryableError)
     }
 
+    private fun bbTestPr(
+        sourceSha: String? = "deadbeef01",
+        targetSha: String? = "cafebabe02",
+        sourceBranch: String = "feat",
+        targetBranch: String = "main",
+    ) = com.prworkspace.app.core.model.PullRequestSummary(
+        id = "3", repositoryId = "acme/r1", repositoryFullName = "acme/r1", number = 3,
+        title = "t", authorId = "{other}", authorLogin = "o", sourceBranch = sourceBranch, targetBranch = targetBranch,
+        sourceSha = sourceSha, targetSha = targetSha, createdAt = 1, updatedAt = 2,
+        htmlUrl = "https://bitbucket.org/acme/r1/pull-requests/3",
+    )
+
     @Test
-    fun `bitbucket per-path diff retrieval streams only requested path`() = runBlocking {
+    fun `bitbucket per-path diff uses PR diff endpoint matching diffstat files`() = runBlocking {
         MockWebServer().use { server ->
             val (provider, _) = bbSetup(server)
             val diffBody = "diff --git a/src/a.txt b/src/a.txt\n--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,1 +1,2 @@\n ctx\n+added\n"
             server.enqueue(MockResponse().setBody(diffBody))
 
-            val pr = com.prworkspace.app.core.model.PullRequestSummary(
-                id = "3", repositoryId = "acme/r1", repositoryFullName = "acme/r1", number = 3,
-                title = "t", authorId = "{other}", authorLogin = "o", sourceBranch = "feat", targetBranch = "main",
-                sourceSha = "deadbeef01", targetSha = "cafebabe02", createdAt = 1, updatedAt = 2,
-                htmlUrl = "https://bitbucket.org/acme/r1/pull-requests/3",
-            )
             val file = com.prworkspace.app.core.model.ChangedFile(path = "src/a.txt", status = com.prworkspace.app.core.model.FileChangeStatus.MODIFIED)
-            val state = provider.loadFileDiff(pr, file, com.prworkspace.app.domain.pr.SessionDiffBudget(), com.prworkspace.app.domain.pr.DiffBudgetConfig())
+            val state = provider.loadFileDiff(bbTestPr(), file, com.prworkspace.app.domain.pr.SessionDiffBudget(), com.prworkspace.app.domain.pr.DiffBudgetConfig())
             assertTrue(state is com.prworkspace.app.core.model.FileDiffState.Loaded)
+            assertEquals(1, (state as com.prworkspace.app.core.model.FileDiffState.Loaded).lines.count { it.kind == com.prworkspace.app.core.model.DiffLineKind.ADDITION })
             val req = server.takeRequest()
-            assertTrue(req.path!!.startsWith("/2.0/repositories/acme/r1/diff/cafebabe02..deadbeef01"))
+            assertTrue(req.path!!.startsWith("/2.0/repositories/acme/r1/pullrequests/3/diff"))
             assertEquals("src/a.txt", req.requestUrl!!.queryParameter("path"))
+        }
+    }
+
+    @Test
+    fun `bitbucket file diff falls back to source-dot-dot-target topic diff when PR diff misses file`() = runBlocking {
+        MockWebServer().use { server ->
+            val (provider, _) = bbSetup(server)
+            server.enqueue(MockResponse().setBody(""))
+            val fallbackBody = "diff --git a/src/a.txt b/src/a.txt\n--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,1 +1,2 @@\n ctx\n+fallback\n"
+            server.enqueue(MockResponse().setBody(fallbackBody))
+
+            val file = com.prworkspace.app.core.model.ChangedFile(path = "src/a.txt", status = com.prworkspace.app.core.model.FileChangeStatus.MODIFIED)
+            val state = provider.loadFileDiff(bbTestPr(), file, com.prworkspace.app.domain.pr.SessionDiffBudget(), com.prworkspace.app.domain.pr.DiffBudgetConfig())
+            assertTrue("Expected Loaded but got $state", state is com.prworkspace.app.core.model.FileDiffState.Loaded)
+            val first = server.takeRequest()
+            assertTrue(first.path!!.startsWith("/2.0/repositories/acme/r1/pullrequests/3/diff"))
+            val second = server.takeRequest()
+            // Bitbucket revspec is <source>..<target> (first = source), NOT git diff order.
+            assertTrue(second.requestUrl!!.encodedPath.startsWith("/2.0/repositories/acme/r1/diff/deadbeef01..cafebabe02"))
+            assertEquals("true", second.requestUrl!!.queryParameter("topic"))
+            assertEquals("src/a.txt", second.requestUrl!!.queryParameter("path"))
+        }
+    }
+
+    @Test
+    fun `bitbucket file diff fallback URL-encodes slashes in branch names`() = runBlocking {
+        MockWebServer().use { server ->
+            val (provider, _) = bbSetup(server)
+            server.enqueue(MockResponse().setResponseCode(404))
+            val fallbackBody = "diff --git a/src/a.txt b/src/a.txt\n--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,1 +1,2 @@\n ctx\n+x\n"
+            server.enqueue(MockResponse().setBody(fallbackBody))
+
+            val file = com.prworkspace.app.core.model.ChangedFile(path = "src/a.txt", status = com.prworkspace.app.core.model.FileChangeStatus.MODIFIED)
+            val state = provider.loadFileDiff(
+                bbTestPr(sourceSha = null, targetSha = null, sourceBranch = "feature/foo", targetBranch = "main"),
+                file, com.prworkspace.app.domain.pr.SessionDiffBudget(), com.prworkspace.app.domain.pr.DiffBudgetConfig(),
+            )
+            assertTrue("Expected Loaded but got $state", state is com.prworkspace.app.core.model.FileDiffState.Loaded)
+            server.takeRequest()
+            val second = server.takeRequest()
+            assertTrue("Encoded slash expected in spec segment: ${second.path}", second.requestUrl!!.encodedPath.contains("feature%2Ffoo..main"))
+        }
+    }
+
+    @Test
+    fun `diff parser handles missing diff-git headers, deleted files, renames, and quoted paths`() {
+        fun parse(body: String, target: String, prev: String? = null): com.prworkspace.app.core.model.FileDiffState =
+            com.prworkspace.app.domain.pr.DiffEngine.parseFilePatch(
+                input = body.byteInputStream(), targetPath = target, previousPath = prev,
+            )
+
+        // Header-only unified diff without diff --git lines (some Bitbucket endpoints omit them).
+        val noDiffGit = parse("--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,1 +1,2 @@\n ctx\n+added\n", "src/a.txt")
+        assertTrue(noDiffGit is com.prworkspace.app.core.model.FileDiffState.Loaded)
+        assertEquals(3, (noDiffGit as com.prworkspace.app.core.model.FileDiffState.Loaded).lines.size)
+
+        // Deleted file has +++ /dev/null and must match via --- a/... (and diff --git).
+        val deleted = parse("diff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-bye\n", "old.txt")
+        assertTrue(deleted is com.prworkspace.app.core.model.FileDiffState.Loaded)
+        assertEquals(1, (deleted as com.prworkspace.app.core.model.FileDiffState.Loaded).lines.count { it.kind == com.prworkspace.app.core.model.DiffLineKind.DELETION })
+
+        // Renamed file matched by previousPath.
+        val renamed = parse("diff --git a/old/name.kt b/new/name.kt\n--- a/old/name.kt\n+++ b/new/name.kt\n@@ -1,1 +1,1 @@\n-old\n+new\n", "other.kt", prev = "old/name.kt")
+        assertTrue(renamed is com.prworkspace.app.core.model.FileDiffState.Loaded)
+
+        // Quoted path with spaces in diff --git header.
+        val spaced = parse("diff --git \"a/docs/my file.md\" \"b/docs/my file.md\"\n--- \"a/docs/my file.md\"\n+++ \"b/docs/my file.md\"\n@@ -1,1 +1,2 @@\n hi\n+there\n", "docs/my file.md")
+        assertTrue("Expected quoted space path to match, got $spaced", spaced is com.prworkspace.app.core.model.FileDiffState.Loaded)
+    }
+
+    @Test
+    fun `bitbucket compareBranches uses source-dot-dot-target revspec with topic=true`() = runBlocking {
+        MockWebServer().use { server ->
+            val (provider, _) = bbSetup(server)
+            server.enqueue(MockResponse().setBody("{\"name\":\"main\",\"target\":{\"hash\":\"cafebabe02\"}}"))
+            server.enqueue(MockResponse().setBody("{\"name\":\"feat\",\"target\":{\"hash\":\"deadbeef01\"}}"))
+            server.enqueue(MockResponse().setBody("{\"size\":1,\"values\":[{\"status\":\"modified\",\"lines_added\":1,\"lines_removed\":0,\"new\":{\"path\":\"src/a.txt\"}}]}"))
+            server.enqueue(MockResponse().setBody("{\"size\":2,\"values\":[{\"hash\":\"h1\",\"message\":\"m1\",\"date\":\"2024-01-01T00:00:00Z\"}]}"))
+            server.enqueue(MockResponse().setBody("{\"size\":0,\"values\":[]}"))
+
+            val res = provider.compareBranches("acme/r1", "main", "feat")
+            assertEquals(1, res.files.size)
+            server.takeRequest()
+            server.takeRequest()
+            val diffstatReq = server.takeRequest()
+            assertTrue(diffstatReq.requestUrl!!.encodedPath.startsWith("/2.0/repositories/acme/r1/diffstat/deadbeef01..cafebabe02"))
+            assertEquals("true", diffstatReq.requestUrl!!.queryParameter("topic"))
         }
     }
 

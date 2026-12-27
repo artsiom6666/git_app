@@ -125,6 +125,7 @@ object DiffEngine {
         fileKnownGenerated: Boolean = false,
         patchBodyOnly: Boolean = false,
         shouldStop: () -> Boolean = { false },
+        previousPath: String? = null,
     ): FileDiffState {
         val counting = CountingInputStream(input)
         val sessionLimit = sessionBudget?.limitBytes() ?: config.maxSessionDownloadBytes
@@ -136,7 +137,6 @@ object DiffEngine {
             config.maxLineChars,
         )
 
-        var startedSection = patchBodyOnly
         var inTargetSection = patchBodyOnly
         var targetFileSeen = patchBodyOnly
         var binary = false
@@ -156,6 +156,16 @@ object DiffEngine {
 
         val rawLines = ArrayList<MutableDiffLine>()
         val pathLabel = targetPath.orEmpty()
+        val targetPaths = buildSet {
+            if (!targetPath.isNullOrBlank()) add(targetPath)
+            if (!previousPath.isNullOrBlank()) add(previousPath)
+        }
+        var pendingOldHeaderPath: String? = null
+
+        fun headerMatches(p: String?): Boolean {
+            if (p == null || p == "/dev/null") return false
+            return targetPath == null || p in targetPaths || stripPrefix(p) in targetPaths
+        }
 
         fun stopIfBudget(): Boolean {
             val streamCapHit = counting.bytesRead >= maxStreamBytes
@@ -192,31 +202,38 @@ object DiffEngine {
                 break
             }
 
+            val hunkExhausted = inHunk && oldRemaining <= 0 && newRemaining <= 0
             if (!inTargetSection) {
-                if (raw.text.startsWith("diff --git ")) {
-                    startedSection = true
-                    val candidate = extractPathFromDiffGit(raw.text)
-                    val isMatch = targetPath == null || candidate == targetPath ||
-                        stripPrefix(candidate) == targetPath
-                    if (isMatch) {
-                        inTargetSection = true
-                        targetFileSeen = true
-                        sectionBytes = raw.rawChars.toLong() + 1
-                        if (stopIfBudget()) break
-                        continue
+                var matchedSection = false
+                when {
+                    raw.text.startsWith("diff --git ") -> {
+                        pendingOldHeaderPath = null
+                        matchedSection = targetPath == null || extractPathsFromDiffGit(raw.text).any { headerMatches(it) }
                     }
-                } else if (startedSection && targetPath != null && raw.text.startsWith("+++ ")) {
-                    val p = raw.text.removePrefix("+++ ").trim()
-                    if (p != "/dev/null" && stripPrefix(p) == targetPath) {
-                        inTargetSection = true
-                        targetFileSeen = true
+                    (!inHunk || hunkExhausted) && raw.text.startsWith("--- ") -> {
+                        // May be deleted-file old path when +++ is /dev/null, or a header-only diff without diff --git.
+                        pendingOldHeaderPath = cleanHeaderPath(raw.text.removePrefix("--- "))
                     }
+                    (!inHunk || hunkExhausted) && raw.text.startsWith("+++ ") -> {
+                        val newP = cleanHeaderPath(raw.text.removePrefix("+++ "))
+                        val oldP = pendingOldHeaderPath
+                        pendingOldHeaderPath = null
+                        matchedSection = headerMatches(newP) || headerMatches(oldP)
+                    }
+                }
+                if (matchedSection) {
+                    inTargetSection = true
+                    inHunk = false
+                    targetFileSeen = true
+                    sectionBytes = raw.rawChars.toLong() + 1
+                    if (stopIfBudget()) break
+                    continue
                 }
                 if (!inTargetSection) {
                     if (stopIfBudget()) break
                     continue
                 }
-            } else if (raw.text.startsWith("diff --git ")) {
+            } else if (raw.text.startsWith("diff --git ") || (currentHunkIndex >= 0 && (!inHunk || hunkExhausted) && raw.text.startsWith("--- "))) {
                 // Beginning of the next file in a multi-file diff: our file is complete.
                 if (inHunk && (oldRemaining > 0 || newRemaining > 0)) {
                     providerIncomplete = true
@@ -249,8 +266,13 @@ object DiffEngine {
                     diffPosition++
                     rawLines.add(MutableDiffLine(DiffLineKind.HUNK_HEADER, raw.text, position = diffPosition, hunkIndex = currentHunkIndex))
                 }
-                !inHunk -> {
-                    // Pre-hunk file headers (diff --git, index, --- , +++ , mode lines) omitted from per-file line list
+                raw.text.startsWith("\\") -> {
+                    diffPosition++
+                    rawLines.add(MutableDiffLine(DiffLineKind.METADATA, raw.text, position = diffPosition, hunkIndex = currentHunkIndex))
+                }
+                !inHunk || hunkExhausted -> {
+                    // Pre-hunk file headers (diff --git, index, --- , +++ , mode lines) and trailing separators omitted.
+                    inHunk = false
                 }
                 raw.text.startsWith("-") -> {
                     oldRemaining--
@@ -277,10 +299,6 @@ object DiffEngine {
                     )
                     oldLineNo++
                     newLineNo++
-                }
-                raw.text.startsWith("\\") -> {
-                    diffPosition++
-                    rawLines.add(MutableDiffLine(DiffLineKind.METADATA, raw.text, position = diffPosition, hunkIndex = currentHunkIndex))
                 }
                 else -> {
                     rawLines.add(MutableDiffLine(DiffLineKind.METADATA, raw.text, hunkIndex = currentHunkIndex))
@@ -374,12 +392,25 @@ object DiffEngine {
         )
     }
 
-    private fun extractPathFromDiffGit(header: String): String {
+    private fun extractPathsFromDiffGit(header: String): List<String> {
         val rest = header.removePrefix("diff --git ").trim()
+        val quotedB = rest.lastIndexOf(" \"b/")
+        if (quotedB >= 0 && quotedB > rest.lastIndexOf(" b/")) {
+            val aRaw = cleanHeaderPath(rest.substring(0, quotedB))
+            val bRaw = cleanHeaderPath(rest.substring(quotedB + 2))
+            return listOf(aRaw, bRaw)
+        }
         val bIndex = rest.lastIndexOf(" b/")
-        if (bIndex >= 0) return rest.substring(bIndex + 3)
-        return rest.split(" ").lastOrNull()?.removePrefix("b/") ?: rest
+        if (bIndex >= 0) {
+            return listOf(cleanHeaderPath(rest.substring(0, bIndex)), cleanHeaderPath(rest.substring(bIndex + 1)))
+        }
+        return listOf(cleanHeaderPath(rest.split(" ").lastOrNull().orEmpty()))
     }
 
-    private fun stripPrefix(p: String): String = p.removePrefix("a/").removePrefix("b/")
+    private fun cleanHeaderPath(raw: String): String = raw.substringBefore('\t').trim().removeSurrounding("\"")
+
+    private fun stripPrefix(p: String): String {
+        val q = p.trim().removeSurrounding("\"")
+        return if (q.startsWith("a/") || q.startsWith("b/")) q.substring(2) else q
+    }
 }

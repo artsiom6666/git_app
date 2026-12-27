@@ -817,18 +817,36 @@ private fun FileDiffTab(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Outlined.Info, contentDescription = null)
                                 Spacer(Modifier.width(8.dp))
-                                Text(diffState.reason.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    when (diffState.reason) {
+                                        com.prworkspace.app.core.model.DiffUnavailableReason.BINARY -> "Binary file"
+                                        com.prworkspace.app.core.model.DiffUnavailableReason.NOT_FOUND -> "File patch not found in diff"
+                                        com.prworkspace.app.core.model.DiffUnavailableReason.OVERSIZED -> "Diff too large to preview"
+                                        com.prworkspace.app.core.model.DiffUnavailableReason.GENERATED_TOO_LARGE -> "Generated file too large"
+                                        com.prworkspace.app.core.model.DiffUnavailableReason.BUDGET_EXHAUSTED -> "Session download budget reached"
+                                        com.prworkspace.app.core.model.DiffUnavailableReason.MISSING_PROVIDER_PATCH -> "Provider did not include patch"
+                                        com.prworkspace.app.core.model.DiffUnavailableReason.PROVIDER_TRUNCATED -> "Provider diff was truncated"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
                             }
                             Spacer(Modifier.height(6.dp))
                             Text(diffState.message, style = MaterialTheme.typography.bodySmall)
                             Spacer(Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (diffState.reason != com.prworkspace.app.core.model.DiffUnavailableReason.BINARY) {
+                                    TextButton(onClick = onRetry) { Text("Retry") }
+                                }
                                 val html = file?.webUrl ?: state.details?.pr?.htmlUrl
                                 if (html != null) {
                                     OutlinedButton(onClick = { openUrlInBrowser(ctx, html) }) { Text("Open in provider") }
                                 }
                                 if (diffState.reason == com.prworkspace.app.core.model.DiffUnavailableReason.BUDGET_EXHAUSTED) {
-                                    Button(onClick = onExtendBudget) { Text("Extend session budget") }
+                                    Button(onClick = onExtendBudget) { Text("Extend budget") }
                                 }
                             }
                         }
