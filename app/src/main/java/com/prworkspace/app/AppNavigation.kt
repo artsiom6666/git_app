@@ -66,6 +66,7 @@ fun PrWorkspaceNavHost(lineWrap: Boolean) {
                     onSetRepoFilter = vm::setRepositoryFilter,
                     onSearchChange = vm::setSearchQuery,
                     onToggleSection = vm::toggleSection,
+                    onRefreshAllOpenCount = vm::onRefreshAllOpenCount,
                     onLoadMore = vm::loadMore,
                     onDismissBanner = vm::dismissBanner,
                     onRename = { name -> wsId?.let { sharedSettingsViewModel.renameWorkspace(it, name) } },
@@ -112,6 +113,11 @@ fun PrWorkspaceNavHost(lineWrap: Boolean) {
                     onConfirmUpdateBranch = vm::confirmUpdateBranch,
                     onClearActionFeedback = vm::clearActionFeedback,
                     onClearExternalUrl = vm::clearExternalUrlToOpen,
+                    onRequestClosePr = vm::requestClosePr,
+                    onDismissClosePrConfirm = vm::dismissClosePrConfirm,
+                    onConfirmClosePr = vm::confirmClosePr,
+                    onOpenInlineThread = vm::openInlineThread,
+                    onInlineScrollHandled = vm::onInlineScrollHandled,
                 )
             }
 

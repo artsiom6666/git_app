@@ -3,6 +3,7 @@ package com.prworkspace.app.feature.prdetail
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import android.net.Uri
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.selection.selectable
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -39,6 +41,7 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -91,6 +94,8 @@ import com.prworkspace.app.core.model.InlineTarget
 import com.prworkspace.app.core.model.MergeStrategy
 import com.prworkspace.app.core.model.MergeabilityState
 import com.prworkspace.app.core.model.ReviewEventState
+import com.prworkspace.app.domain.pr.InlineCommentThread
+import com.prworkspace.app.domain.pr.InlineCommentThreads
 import com.prworkspace.app.feature.settings.openUrlInBrowser
 import com.prworkspace.app.ui.theme.LocalSemantic
 
@@ -131,6 +136,11 @@ fun PrDetailScreen(
     onConfirmUpdateBranch: () -> Unit,
     onClearActionFeedback: () -> Unit,
     onClearExternalUrl: () -> Unit,
+    onRequestClosePr: () -> Unit = {},
+    onDismissClosePrConfirm: () -> Unit = {},
+    onConfirmClosePr: () -> Unit = {},
+    onOpenInlineThread: (InlineCommentThread) -> Unit = {},
+    onInlineScrollHandled: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val details = state.details
@@ -245,6 +255,14 @@ fun PrDetailScreen(
                     Button(onClick = { onOpenMergeDialog(MergeStrategy.MERGE_COMMIT) }, enabled = !running) { Text("Merge") }
                     OutlinedButton(onClick = { onOpenMergeDialog(MergeStrategy.SQUASH) }, enabled = !running && (caps?.canSquash != false)) { Text("Squash and merge") }
                     UpdateBranchButton(state, onRequestUpdateBranch, running)
+                    if (details?.pr?.isOpen == true) {
+                        OutlinedButton(
+                            onClick = onRequestClosePr,
+                            enabled = !running,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            modifier = Modifier.testTag("close_pr_button"),
+                        ) { Text("Close PR") }
+                    }
                 }
             }
         },
@@ -303,6 +321,7 @@ fun PrDetailScreen(
                                         nowMillis = System.currentTimeMillis(),
                                         onCommentDraftChange = onCommentDraftChange,
                                         onPostComment = onPostComment,
+                                        onOpenInlineThread = onOpenInlineThread,
                                     )
                                 }
                                 PrDetailTab.FILES -> {
@@ -310,18 +329,28 @@ fun PrDetailScreen(
                                         FilesListTab(state = state, onOpenFile = onOpenFile, onLoadMoreFiles = onLoadMoreFiles)
                                     } else {
                                         val file = state.files.firstOrNull { it.path == state.selectedFilePath }
+                                        val selectedPath = state.selectedFilePath!!
+                                        val fileThreads = remember(details.inlineComments, selectedPath, file?.previousPath) {
+                                            InlineCommentThreads.group(details.inlineComments).filter { t ->
+                                                t.anchorPath == selectedPath ||
+                                                    (file?.previousPath != null && t.anchorPath == file.previousPath)
+                                            }
+                                        }
                                         FileDiffTab(
-                                            filePath = state.selectedFilePath!!,
+                                            filePath = selectedPath,
                                             file = file,
-                                            diffState = state.fileDiffs[state.selectedFilePath!!] ?: FileDiffState.NotLoaded,
-                                            renderedCount = state.renderedLineCounts[state.selectedFilePath!!] ?: 1000,
-                                            inlineComments = details.inlineComments.filter { it.path == state.selectedFilePath },
+                                            diffState = state.fileDiffs[selectedPath] ?: FileDiffState.NotLoaded,
+                                            renderedCount = state.renderedLineCounts[selectedPath] ?: 1000,
+                                            threads = fileThreads,
+                                            highlightedInlineThreadId = state.highlightedInlineThreadId,
+                                            scrollToInlineThreadId = state.scrollToInlineThreadId,
+                                            onInlineScrollHandled = onInlineScrollHandled,
                                             supportsInline = details.capabilities.supportsInlineComments,
                                             lineWrap = lineWrap,
                                             state = state,
                                             onBackToFiles = onCloseSelectedFile,
                                             onRetry = { if (file != null) onRetryFileDiff(file) },
-                                            onShowMoreLines = { onShowMoreLines(state.selectedFilePath!!) },
+                                            onShowMoreLines = { onShowMoreLines(selectedPath) },
                                             onExtendBudget = onExtendBudget,
                                             onOpenInlineComment = onOpenInlineComment,
                                         )
@@ -521,6 +550,41 @@ fun PrDetailScreen(
             dismissButton = { TextButton(onClick = onDismissUpdateBranchConfirm) { Text("Cancel") } },
         )
     }
+
+    // Close PR confirmation dialog
+    if (state.showClosePrConfirm && details != null) {
+        val pr = details.pr
+        val running = state.actionState is OperationState.Running
+        AlertDialog(
+            onDismissRequest = onDismissClosePrConfirm,
+            title = { Text("Close pull request #${pr.number}?") },
+            text = {
+                Column {
+                    Text("${pr.repositoryFullName} #${pr.number}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                    Text(pr.title, style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "This closes (or on Bitbucket declines) the pull request on the provider without merging. The source branch '${pr.sourceBranch}' is kept.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (state.actionFeedback != null && !running) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(state.actionFeedback, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = onConfirmClosePr,
+                    enabled = !running && pr.isOpen,
+                    modifier = Modifier.testTag("confirm_close_pr_button"),
+                ) {
+                    Text(if (running) "Closing…" else "Close PR", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = onDismissClosePrConfirm, enabled = !running) { Text("Cancel") } },
+        )
+    }
 }
 
 @Composable
@@ -537,15 +601,24 @@ private fun ConversationTab(
     nowMillis: Long,
     onCommentDraftChange: (String) -> Unit,
     onPostComment: () -> Unit,
+    onOpenInlineThread: (InlineCommentThread) -> Unit,
 ) {
     val details = state.details ?: return
     val pr = details.pr
 
-    data class TimelineEntry(val timestamp: Long, val isReview: Boolean, val comment: Comment?, val review: com.prworkspace.app.core.model.ReviewEvent?)
+    data class TimelineEntry(
+        val timestamp: Long,
+        val kind: String,
+        val comment: Comment? = null,
+        val review: com.prworkspace.app.core.model.ReviewEvent? = null,
+        val inlineThread: InlineCommentThread? = null,
+    )
 
+    val inlineThreads = remember(details.inlineComments) { InlineCommentThreads.group(details.inlineComments) }
     val timeline = mutableListOf<TimelineEntry>()
-    details.comments.forEach { timeline.add(TimelineEntry(it.createdAt, false, it, null)) }
-    details.reviews.filter { !it.body.isNullOrBlank() }.forEach { timeline.add(TimelineEntry(it.submittedAt, true, null, it)) }
+    details.comments.forEach { timeline.add(TimelineEntry(it.createdAt, "general", comment = it)) }
+    details.reviews.filter { !it.body.isNullOrBlank() }.forEach { timeline.add(TimelineEntry(it.submittedAt, "review", review = it)) }
+    inlineThreads.forEach { timeline.add(TimelineEntry(it.root.createdAt, "inline", inlineThread = it)) }
     timeline.sortBy { it.timestamp }
 
     LazyColumn(
@@ -599,38 +672,70 @@ private fun ConversationTab(
         }
 
         item(key = "conversation_header") {
-            Text("Conversation (${details.comments.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Column {
+                Text("Conversation (${timeline.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                if (inlineThreads.isNotEmpty()) {
+                    Text(
+                        "Includes ${inlineThreads.size} inline review thread${if (inlineThreads.size == 1) "" else "s"} (${details.inlineComments.size} comment${if (details.inlineComments.size == 1) "" else "s"})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
         }
 
-        items(items = timeline, key = { entry -> (if (entry.isReview) "rev_" else "com_") + (entry.review?.id ?: entry.comment?.id) }) { entry ->
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(entry.comment?.authorName ?: entry.review?.reviewerLogin.orEmpty(), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                        Text(RelativeTime.format(entry.timestamp, nowMillis), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    if (entry.review != null) {
-                        Spacer(Modifier.height(4.dp))
-                        val label = when (entry.review.state) {
-                            ReviewEventState.APPROVED -> "Approved these changes"
-                            ReviewEventState.CHANGES_REQUESTED -> "Requested changes"
-                            ReviewEventState.COMMENTED -> "Reviewed (commented)"
-                            ReviewEventState.DISMISSED -> "Dismissed review"
-                            ReviewEventState.PENDING -> "Pending review"
+        items(
+            items = timeline,
+            key = { entry ->
+                when (entry.kind) {
+                    "review" -> "rev_" + entry.review?.id
+                    "inline" -> "inline_" + entry.inlineThread?.root?.id
+                    else -> "com_" + entry.comment?.id
+                }
+            },
+        ) { entry ->
+            if (entry.inlineThread != null) {
+                val thread = entry.inlineThread
+                InlineCommentThreadCard(
+                    thread = thread,
+                    nowMillis = nowMillis,
+                    showHunk = true,
+                    showLocation = true,
+                    highlighted = false,
+                    tagPrefix = "conversation_inline_thread",
+                    onOpenInDiff = { onOpenInlineThread(thread) },
+                    providerUrl = providerCommentUrl(pr.htmlUrl, thread.root),
+                )
+            } else {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(entry.comment?.authorName ?: entry.review?.reviewerLogin.orEmpty(), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                            Text(RelativeTime.format(entry.timestamp, nowMillis), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                if (entry.review.state == ReviewEventState.CHANGES_REQUESTED) Icons.Outlined.WarningAmber else Icons.Outlined.Check,
-                                contentDescription = null,
-                                modifier = Modifier.width(14.dp).height(14.dp),
-                                tint = if (entry.review.state == ReviewEventState.CHANGES_REQUESTED) LocalSemantic.attention else MaterialTheme.colorScheme.primary,
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
+                        if (entry.review != null) {
+                            Spacer(Modifier.height(4.dp))
+                            val label = when (entry.review.state) {
+                                ReviewEventState.APPROVED -> "Approved these changes"
+                                ReviewEventState.CHANGES_REQUESTED -> "Requested changes"
+                                ReviewEventState.COMMENTED -> "Reviewed (commented)"
+                                ReviewEventState.DISMISSED -> "Dismissed review"
+                                ReviewEventState.PENDING -> "Pending review"
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    if (entry.review.state == ReviewEventState.CHANGES_REQUESTED) Icons.Outlined.WarningAmber else Icons.Outlined.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.width(14.dp).height(14.dp),
+                                    tint = if (entry.review.state == ReviewEventState.CHANGES_REQUESTED) LocalSemantic.attention else MaterialTheme.colorScheme.primary,
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
+                            }
                         }
+                        Spacer(Modifier.height(6.dp))
+                        SafeMarkdownView(entry.comment?.body ?: entry.review?.body.orEmpty())
                     }
-                    Spacer(Modifier.height(6.dp))
-                    SafeMarkdownView(entry.comment?.body ?: entry.review?.body.orEmpty())
                 }
             }
         }
@@ -659,6 +764,9 @@ private fun ConversationTab(
         }
     }
 }
+
+private fun providerCommentUrl(prHtmlUrl: String, comment: Comment): String =
+    if (prHtmlUrl.contains("github")) "${prHtmlUrl}#discussion_r${comment.id}" else prHtmlUrl
 
 @Composable
 private fun FilesListTab(state: PrDetailUiState, onOpenFile: (ChangedFile) -> Unit, onLoadMoreFiles: () -> Unit) {
@@ -755,7 +863,10 @@ private fun FileDiffTab(
     file: ChangedFile?,
     diffState: FileDiffState,
     renderedCount: Int,
-    inlineComments: List<Comment>,
+    threads: List<InlineCommentThread>,
+    highlightedInlineThreadId: String?,
+    scrollToInlineThreadId: String?,
+    onInlineScrollHandled: () -> Unit,
     supportsInline: Boolean,
     lineWrap: Boolean,
     state: PrDetailUiState,
@@ -767,10 +878,52 @@ private fun FileDiffTab(
 ) {
     val semantic = LocalSemantic
     val ctx = LocalContext.current
+    val listState = rememberLazyListState()
 
-    val matchedCommentKeys = remember(inlineComments, diffState) { mutableSetOf<String>() }
+    val loadedDiff = diffState as? FileDiffState.Loaded
+    val allLines = loadedDiff?.lines.orEmpty()
+    val visible = remember(allLines, renderedCount) { allLines.take(renderedCount) }
+    val showTruncation = loadedDiff?.let { it.isLocallyTruncated || it.isProviderTruncated || it.truncationReason != null } ?: false
+    val showBudget = loadedDiff != null && state.sessionBudgetSpentBytes >= state.sessionBudgetLimitBytes - 1 * 1024 * 1024
+    val precedingItemCount = 1 + (if (showTruncation) 1 else 0) + (if (showBudget) 1 else 0)
+    val matchedByLineKey = remember(visible, threads) {
+        val map = LinkedHashMap<Int, MutableList<InlineCommentThread>>()
+        for (t in threads) {
+            val idx = InlineCommentThreads.findAnchorLineIndex(visible, t)
+            if (idx != null) map.getOrPut(visible[idx].index) { mutableListOf() }.add(t)
+        }
+        map
+    }
+    val unmatched = remember(visible, threads) {
+        threads.filter { t -> InlineCommentThreads.findAnchorLineIndex(visible, t) == null }
+    }
 
-    LazyColumn(modifier = Modifier.fillMaxSize()) {
+    LaunchedEffect(scrollToInlineThreadId, renderedCount, diffState) {
+        val targetId = scrollToInlineThreadId ?: return@LaunchedEffect
+        val thread = threads.firstOrNull { it.root.id == targetId } ?: return@LaunchedEffect
+        if (loadedDiff == null) return@LaunchedEffect
+        val idxInVisible = InlineCommentThreads.findAnchorLineIndex(visible, thread)
+        if (idxInVisible != null) {
+            listState.animateScrollToItem(precedingItemCount + idxInVisible)
+            onInlineScrollHandled()
+        } else {
+            val fullIdx = InlineCommentThreads.findAnchorLineIndex(allLines, thread)
+            if (fullIdx != null && fullIdx >= visible.size) {
+                onShowMoreLines()
+            } else {
+                val unmatchedIdx = unmatched.indexOfFirst { it.root.id == targetId }
+                val pos = if (unmatchedIdx >= 0) {
+                    precedingItemCount + visible.size + 2 + unmatchedIdx
+                } else {
+                    precedingItemCount
+                }
+                listState.animateScrollToItem(pos.coerceAtLeast(0))
+                onInlineScrollHandled()
+            }
+        }
+    }
+
+    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
         item("diff_header") {
             Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
                 Column(Modifier.fillMaxWidth().padding(10.dp)) {
@@ -873,9 +1026,7 @@ private fun FileDiffTab(
                 }
             }
             is FileDiffState.Loaded -> {
-                val allLines = diffState.lines
-                val visible = allLines.take(renderedCount)
-                if (diffState.isLocallyTruncated || diffState.isProviderTruncated || diffState.truncationReason != null) {
+                if (showTruncation) {
                     item("truncation_banner") {
                         Surface(color = LocalSemantic.attentionContainer) {
                             Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -889,7 +1040,7 @@ private fun FileDiffTab(
                         }
                     }
                 }
-                if (state.sessionBudgetSpentBytes >= state.sessionBudgetLimitBytes - 1 * 1024 * 1024) {
+                if (showBudget) {
                     item("budget_notice") {
                         Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text("Session download budget low (${state.sessionBudgetSpentBytes / (1024 * 1024)} MiB used).", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
@@ -897,15 +1048,6 @@ private fun FileDiffTab(
                         }
                     }
                 }
-
-                val inlineMap = HashMap<String, MutableList<Comment>>()
-                inlineComments.forEach { c ->
-                    val side = c.side ?: InlineSide.NEW
-                    val key = "$side:${c.line ?: c.originalLine}"
-                    inlineMap.getOrPut(key) { mutableListOf() }.add(c)
-                    if (c.position != null) matchedCommentKeys.add("pos:${c.position}")
-                }
-                val consumedCommentIds = mutableSetOf<String>()
 
                 items(items = visible, key = { it.index }) { line ->
                     Column {
@@ -917,14 +1059,17 @@ private fun FileDiffTab(
                                 { onOpenInlineComment(line.inlineTarget!!, line.text) }
                             } else null,
                         )
-                        // Attach inline comment threads anchored at this exact provider line+side
-                        val target = line.inlineTarget
-                        val commentsHere = if (target != null) {
-                            inlineMap["${target.side}:${target.line}"].orEmpty()
-                        } else emptyList()
-                        commentsHere.forEach { c ->
-                            consumedCommentIds.add(c.id)
-                            InlineCommentThreadCard(c = c)
+                        matchedByLineKey[line.index].orEmpty().forEach { thread ->
+                            InlineCommentThreadCard(
+                                thread = thread,
+                                nowMillis = System.currentTimeMillis(),
+                                showHunk = false,
+                                showLocation = false,
+                                highlighted = thread.root.id == highlightedInlineThreadId,
+                                tagPrefix = "diff_inline_thread",
+                                onOpenInDiff = null,
+                                providerUrl = state.details?.pr?.htmlUrl?.let { providerCommentUrl(it, thread.root) },
+                            )
                         }
                     }
                 }
@@ -944,13 +1089,21 @@ private fun FileDiffTab(
                     }
                 }
 
-                val unmatched = inlineComments.filter { it.id !in consumedCommentIds }
                 if (unmatched.isNotEmpty()) {
                     item("unmatched_header") {
                         Text("Other inline comments on this file (outdated or outside shown hunks)", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(12.dp), fontWeight = FontWeight.SemiBold)
                     }
-                    items(items = unmatched, key = { "unmatched_" + it.id }) { c ->
-                        InlineCommentThreadCard(c = c)
+                    items(items = unmatched, key = { "unmatched_" + it.root.id }) { thread ->
+                        InlineCommentThreadCard(
+                            thread = thread,
+                            nowMillis = System.currentTimeMillis(),
+                            showHunk = true,
+                            showLocation = true,
+                            highlighted = thread.root.id == highlightedInlineThreadId,
+                            tagPrefix = "diff_inline_thread",
+                            onOpenInDiff = null,
+                            providerUrl = state.details?.pr?.htmlUrl?.let { providerCommentUrl(it, thread.root) },
+                        )
                     }
                 }
             }
@@ -1024,19 +1177,98 @@ private fun DiffLineRow(
 }
 
 @Composable
-private fun InlineCommentThreadCard(c: Comment) {
-    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-        Column(Modifier.padding(10.dp)) {
+private fun InlineCommentThreadCard(
+    thread: InlineCommentThread,
+    nowMillis: Long,
+    showHunk: Boolean,
+    showLocation: Boolean,
+    highlighted: Boolean,
+    tagPrefix: String,
+    onOpenInDiff: (() -> Unit)?,
+    providerUrl: String?,
+) {
+    val ctx = LocalContext.current
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = if (tagPrefix.startsWith("conversation")) 0.dp else 16.dp, vertical = 4.dp)
+            .testTag("${tagPrefix}_${thread.root.id}"),
+        border = if (highlighted) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
+        colors = CardDefaults.cardColors(
+            containerColor = if (tagPrefix.startsWith("conversation")) MaterialTheme.colorScheme.surface
+            else MaterialTheme.colorScheme.surfaceVariant,
+        ),
+    ) {
+        Column(Modifier.padding(12.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(c.authorName, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                Text(
-                    if (c.isResolved) "Resolved" else (c.line?.let { "Line $it" } ?: "Outdated"),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+                Text(thread.root.authorName, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                Text(RelativeTime.format(thread.root.createdAt, nowMillis), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Spacer(Modifier.height(4.dp))
-            SafeMarkdownView(c.body)
+            if (showLocation) {
+                Spacer(Modifier.height(6.dp))
+                Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = MaterialTheme.shapes.small) {
+                    Text(
+                        buildString {
+                            append(thread.anchorPath ?: "Unknown file")
+                            append("  •  ")
+                            append(InlineCommentThreads.anchorLabel(thread))
+                            if (thread.root.isResolved) append("  •  Resolved")
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+            }
+            if (showHunk && !thread.diffHunk.isNullOrBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.small) {
+                    SelectionContainer {
+                        Text(
+                            thread.diffHunk.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                            maxLines = 16,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth().padding(8.dp),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            SafeMarkdownView(thread.root.body)
+            thread.replies.forEach { reply ->
+                Spacer(Modifier.height(8.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(reply.authorName, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                    Text(RelativeTime.format(reply.createdAt, nowMillis), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Spacer(Modifier.height(2.dp))
+                SafeMarkdownView(reply.body)
+            }
+            if (onOpenInDiff != null || providerUrl != null) {
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (onOpenInDiff != null) {
+                        TextButton(
+                            onClick = onOpenInDiff,
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            modifier = Modifier.testTag("open_inline_diff_${thread.root.id}"),
+                        ) {
+                            Text("View lines in diff")
+                        }
+                    }
+                    if (providerUrl != null) {
+                        TextButton(
+                            onClick = { openUrlInBrowser(ctx, providerUrl) },
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                        ) {
+                            Text("Open in provider")
+                        }
+                    }
+                }
+            }
         }
     }
 }

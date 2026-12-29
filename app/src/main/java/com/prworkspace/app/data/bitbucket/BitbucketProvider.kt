@@ -454,6 +454,31 @@ class BitbucketProvider(
         )
     }
 
+    override suspend fun countAllOpenPullRequests(): Int? {
+        suspend fun callCount(q: String?): BbPaginated<BbPr> = executeProviderCall(providerHint = "bitbucket", maxAttempts = 2) {
+            api.listWorkspacePullRequests(
+                workspace = wsScope,
+                state = "OPEN",
+                pagelen = 1,
+                page = 1,
+                q = q,
+                fields = "size",
+            )
+        }
+        val res = if (draftQFilterSupported) {
+            try {
+                callCount(BBQL_NON_DRAFT_Q)
+            } catch (e: ProviderException.ValidationException) {
+                if (e.httpCode != 400) throw e
+                draftQFilterSupported = false
+                callCount(null)
+            }
+        } else {
+            callCount(null)
+        }
+        return res.size
+    }
+
     override suspend fun enrichReviewStates(prs: List<PullRequestSummary>): List<PullRequestSummary> = prs
 
     override suspend fun getPullRequest(prKey: PrKey): PullRequestSummary {
@@ -574,6 +599,51 @@ class BitbucketProvider(
 
     override suspend fun getInlineComments(prKey: PrKey): List<Comment> =
         fetchAllBbComments(prKey).filter { it.inline != null }.map { it.toDomain(true) }
+
+    override suspend fun getAllComments(prKey: PrKey): Pair<List<Comment>, List<Comment>> {
+        // Bitbucket serves general and inline comments from one endpoint (and thread replies often omit
+        // the `inline` object even though their parent is inline). Fetch once and classify by root parent.
+        val raw = fetchAllBbComments(prKey)
+        val byId = raw.associateBy { it.id }
+
+        fun rootOf(c: BbComment): BbComment {
+            var cur = c
+            val seen = HashSet<Long>()
+            while (cur.parent?.id != null && seen.add(cur.id)) {
+                val parentId = cur.parent?.id ?: break
+                val p = byId[parentId] ?: break
+                cur = p
+            }
+            return cur
+        }
+
+        val general = mutableListOf<Comment>()
+        val inline = mutableListOf<Comment>()
+        val rootDomainCache = HashMap<Long, Comment>()
+        for (c in raw) {
+            val rootRaw = rootOf(c)
+            val isInlineThread = rootRaw.inline != null || c.inline != null
+            val domain = c.toDomain(isInlineThread)
+            if (isInlineThread) {
+                if (c.inline == null) {
+                    val rootDom = rootDomainCache.getOrPut(rootRaw.id) { rootRaw.toDomain(true) }
+                    inline.add(
+                        domain.copy(
+                            path = domain.path ?: rootDom.path,
+                            line = domain.line ?: rootDom.line,
+                            originalLine = domain.originalLine ?: rootDom.originalLine,
+                            side = domain.side ?: rootDom.side,
+                        )
+                    )
+                } else {
+                    inline.add(domain)
+                }
+            } else {
+                general.add(domain)
+            }
+        }
+        return Pair(general.sortedBy { it.createdAt }, inline.sortedBy { it.createdAt })
+    }
 
     override suspend fun getReviews(prKey: PrKey): List<ReviewEvent> {
         // Bitbucket current review state is already represented on PR participants; derive events for audit.

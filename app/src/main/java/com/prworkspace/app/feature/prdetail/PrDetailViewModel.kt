@@ -8,6 +8,7 @@ import com.prworkspace.app.core.common.OperationState
 import com.prworkspace.app.core.common.Redactor
 import com.prworkspace.app.core.model.ChangedFile
 import com.prworkspace.app.core.model.Comment
+import com.prworkspace.app.core.model.FileChangeStatus
 import com.prworkspace.app.core.model.FileDiffState
 import com.prworkspace.app.core.model.InlineTarget
 import com.prworkspace.app.core.model.MergeStrategy
@@ -17,6 +18,8 @@ import com.prworkspace.app.core.model.ReviewEvent
 import com.prworkspace.app.data.local.DraftEntity
 import com.prworkspace.app.data.repository.PrRepository
 import com.prworkspace.app.domain.pr.DiffBudgetConfig
+import com.prworkspace.app.domain.pr.InlineCommentThread
+import com.prworkspace.app.domain.pr.InlineCommentThreads
 import com.prworkspace.app.domain.pr.PrActionUseCases
 import com.prworkspace.app.domain.pr.SessionDiffBudget
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -62,6 +65,9 @@ data class PrDetailUiState(
     val inlineBody: String = "",
     val isPostingInline: Boolean = false,
     val inlineError: String? = null,
+    val isOpeningInlineComment: Boolean = false,
+    val highlightedInlineThreadId: String? = null,
+    val scrollToInlineThreadId: String? = null,
     // Operation state machine for actions
     val actionState: OperationState<Any> = OperationState.Idle,
     val actionFeedback: String? = null,
@@ -75,6 +81,8 @@ data class PrDetailUiState(
     val closeSourceBranch: Boolean = false,
     // Confirm update branch
     val showUpdateBranchConfirm: Boolean = false,
+    // Confirm close PR
+    val showClosePrConfirm: Boolean = false,
     // External URL to open (Bitbucket Sync now fallback or Open in provider)
     val externalUrlToOpen: String? = null,
 )
@@ -252,33 +260,67 @@ class PrDetailViewModel @javax.inject.Inject constructor(
     }
 
     fun closeSelectedFile() {
-        _uiState.value = _uiState.value.copy(selectedFilePath = null)
+        _uiState.value = _uiState.value.copy(
+            selectedFilePath = null,
+            highlightedInlineThreadId = null,
+            scrollToInlineThreadId = null,
+        )
     }
 
     fun loadFileDiffIfNeeded(file: ChangedFile, forceReload: Boolean = false) {
         val existing = _uiState.value.fileDiffs[file.path]
         if (!forceReload && (existing is FileDiffState.Loaded || existing is FileDiffState.Loading || existing is FileDiffState.Unavailable)) return
         viewModelScope.launch {
-            val pr = _uiState.value.details?.pr ?: prRepository.getCachedPr(workspaceId, prKey) ?: return@launch
-            lruDiffOrder[file.path] = System.nanoTime()
-            _uiState.value = _uiState.value.copy(fileDiffs = _uiState.value.fileDiffs + (file.path to FileDiffState.Loading))
+            loadFileDiffNow(file, forceReload, ensureThread = null)
+        }
+    }
 
-            val state = loadDiffViaProvider(pr, file)
-            lruDiffOrder[file.path] = System.nanoTime()
-            val updatedMap = LinkedHashMap(_uiState.value.fileDiffs)
-            updatedMap[file.path] = state
-            while (updatedMap.size > maxCachedFileDiffsInMemory) {
-                val eldest = lruDiffOrder.keys.firstOrNull { it != file.path }
-                if (eldest != null) {
-                    updatedMap.remove(eldest)
-                    lruDiffOrder.remove(eldest)
-                } else break
+    private suspend fun loadFileDiffNow(
+        file: ChangedFile,
+        forceReload: Boolean,
+        ensureThread: InlineCommentThread?,
+    ) {
+        val existing = _uiState.value.fileDiffs[file.path]
+        if (!forceReload && (existing is FileDiffState.Loaded || existing is FileDiffState.Loading || existing is FileDiffState.Unavailable)) {
+            if (existing is FileDiffState.Loaded && ensureThread != null) {
+                ensureRenderedLinesForThread(file.path, existing, ensureThread)
             }
+            return
+        }
+        val pr = _uiState.value.details?.pr ?: prRepository.getCachedPr(workspaceId, prKey) ?: return
+        lruDiffOrder[file.path] = System.nanoTime()
+        _uiState.value = _uiState.value.copy(fileDiffs = _uiState.value.fileDiffs + (file.path to FileDiffState.Loading))
+
+        val state = loadDiffViaProvider(pr, file)
+        lruDiffOrder[file.path] = System.nanoTime()
+        val updatedMap = LinkedHashMap(_uiState.value.fileDiffs)
+        updatedMap[file.path] = state
+        while (updatedMap.size > maxCachedFileDiffsInMemory) {
+            val eldest = lruDiffOrder.keys.firstOrNull { it != file.path && it != (_uiState.value.selectedFilePath ?: "") }
+            if (eldest != null) {
+                updatedMap.remove(eldest)
+                lruDiffOrder.remove(eldest)
+            } else break
+        }
+        var nextRendered = maxOf(_uiState.value.renderedLineCounts[file.path] ?: 0, config.initialRenderedLines)
+        if (ensureThread != null && state is FileDiffState.Loaded) {
+            val idx = InlineCommentThreads.findAnchorLineIndex(state.lines, ensureThread)
+            if (idx != null && idx >= nextRendered) nextRendered = idx + 25
+        }
+        _uiState.value = _uiState.value.copy(
+            fileDiffs = updatedMap,
+            renderedLineCounts = _uiState.value.renderedLineCounts + (file.path to nextRendered),
+            sessionBudgetSpentBytes = sessionBudget.spentBytes(),
+            sessionBudgetLimitBytes = sessionBudget.limitBytes(),
+        )
+    }
+
+    private fun ensureRenderedLinesForThread(path: String, loaded: FileDiffState.Loaded, thread: InlineCommentThread) {
+        val idx = InlineCommentThreads.findAnchorLineIndex(loaded.lines, thread) ?: return
+        val current = _uiState.value.renderedLineCounts[path] ?: config.initialRenderedLines
+        if (idx >= current) {
             _uiState.value = _uiState.value.copy(
-                fileDiffs = updatedMap,
-                renderedLineCounts = _uiState.value.renderedLineCounts + (file.path to config.initialRenderedLines),
-                sessionBudgetSpentBytes = sessionBudget.spentBytes(),
-                sessionBudgetLimitBytes = sessionBudget.limitBytes(),
+                renderedLineCounts = _uiState.value.renderedLineCounts + (path to (idx + 25))
             )
         }
     }
@@ -320,6 +362,71 @@ class PrDetailViewModel @javax.inject.Inject constructor(
     fun dismissInlineDialog() {
         if (_uiState.value.isPostingInline) return
         _uiState.value = _uiState.value.copy(inlineTarget = null, inlineBody = "", inlineError = null)
+    }
+
+    /** Opens an inline review comment's file diff from the Conversation timeline and scrolls to its line. */
+    fun openInlineThread(thread: InlineCommentThread) {
+        val path = thread.anchorPath
+        if (path.isNullOrBlank()) {
+            _uiState.value = _uiState.value.copy(actionFeedback = "This comment has no file path to open in the diff.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(
+                selectedTab = PrDetailTab.FILES,
+                selectedFilePath = path,
+                highlightedInlineThreadId = thread.root.id,
+                scrollToInlineThreadId = thread.root.id,
+                isOpeningInlineComment = true,
+            )
+            try {
+                var file = _uiState.value.files.firstOrNull { it.path == path || it.previousPath == path }
+                if (file == null) {
+                    var pageNum = if (_uiState.value.filesLoadedOnce) _uiState.value.filesNextPage else 1
+                    var previousCount = if (_uiState.value.filesLoadedOnce) _uiState.value.files.size else 0
+                    var hasMore = true
+                    var guard = 0
+                    while (file == null && hasMore && guard < 30) {
+                        guard++
+                        val page = try {
+                            prRepository.refreshChangedFilesPage(workspaceId, prKey, pageNum, previousCount)
+                        } catch (c: kotlinx.coroutines.CancellationException) {
+                            throw c
+                        } catch (_: Exception) {
+                            null
+                        } ?: break
+                        val merged = (_uiState.value.files + page.files).distinctBy { it.path }
+                        previousCount = merged.size
+                        pageNum = page.page + 1
+                        hasMore = page.hasNext
+                        _uiState.value = _uiState.value.copy(
+                            files = merged,
+                            filesNextPage = pageNum,
+                            filesHasNext = hasMore,
+                            filesLoadedOnce = true,
+                            filesTruncated = _uiState.value.filesTruncated || page.isListTruncatedByProvider,
+                            filesLimitNote = page.providerLimitNote ?: _uiState.value.filesLimitNote,
+                        )
+                        file = merged.firstOrNull { it.path == path || it.previousPath == path }
+                    }
+                }
+                val targetFile = file ?: ChangedFile(
+                    path = path,
+                    status = FileChangeStatus.MODIFIED,
+                    hasPatch = null,
+                )
+                if (targetFile.path != _uiState.value.selectedFilePath) {
+                    _uiState.value = _uiState.value.copy(selectedFilePath = targetFile.path)
+                }
+                loadFileDiffNow(targetFile, forceReload = false, ensureThread = thread)
+            } finally {
+                _uiState.value = _uiState.value.copy(isOpeningInlineComment = false)
+            }
+        }
+    }
+
+    fun onInlineScrollHandled() {
+        _uiState.value = _uiState.value.copy(scrollToInlineThreadId = null)
     }
 
     fun submitInlineComment() {
@@ -433,6 +540,27 @@ class PrDetailViewModel @javax.inject.Inject constructor(
         }
     }
 
+    fun requestClosePr() {
+        val pr = _uiState.value.details?.pr ?: return
+        if (!pr.isOpen || _uiState.value.actionState is OperationState.Running) return
+        _uiState.value = _uiState.value.copy(showClosePrConfirm = true)
+    }
+
+    fun dismissClosePrConfirm() {
+        if (_uiState.value.actionState is OperationState.Running) return
+        _uiState.value = _uiState.value.copy(showClosePrConfirm = false)
+    }
+
+    fun confirmClosePr() {
+        val pr = _uiState.value.details?.pr ?: return
+        if (_uiState.value.actionState is OperationState.Running) return
+        viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(actionState = OperationState.Running)
+            val result = actionUseCases.closePullRequest(workspaceId, pr)
+            handleActionResult(result, closeDialogs = true)
+        }
+    }
+
     fun requestUpdateBranch() { _uiState.value = _uiState.value.copy(showUpdateBranchConfirm = true) }
     fun dismissUpdateBranchConfirm() {
         if (_uiState.value.actionState is OperationState.Running) return
@@ -476,6 +604,7 @@ class PrDetailViewModel @javax.inject.Inject constructor(
                     actionFeedback = result.value.toString(),
                     reviewDialogMode = if (closeDialogs) null else _uiState.value.reviewDialogMode,
                     showMergeDialog = false,
+                    showClosePrConfirm = if (closeDialogs) false else _uiState.value.showClosePrConfirm,
                 )
                 loadDetails(forceRefresh = true)
             }

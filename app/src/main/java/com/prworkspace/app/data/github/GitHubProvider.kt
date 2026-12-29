@@ -497,6 +497,42 @@ class GitHubProvider(
         )
     }
 
+    override suspend fun countAllOpenPullRequests(): Int? = coroutineScope {
+        val queries = buildAllOpenSearchQueries()
+        if (queries.isEmpty()) return@coroutineScope 0
+        val counts = queries.map { q ->
+            async {
+                try {
+                    if (useGraphQl) {
+                        val envelope = graphqlCall(OPEN_PR_COUNT_QUERY, mapOf("q" to q), isMutation = false)
+                        envelope.objAt("data")?.objAt("search")?.get("issueCount")?.int(0)
+                            ?: restAllOpenCount(q)
+                    } else {
+                        restAllOpenCount(q)
+                    }
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Exception) {
+                    try {
+                        restAllOpenCount(q)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            }
+        }.awaitAll()
+        if (counts.all { it == null }) null else counts.filterNotNull().sum()
+    }
+
+    private suspend fun restAllOpenCount(q: String): Int? {
+        val res = executeProviderCall(providerHint = "github") {
+            api.searchIssues(q, perPage = 1, page = 1)
+        }
+        return res.totalCount
+    }
+
     private fun shouldFallbackFromGraphQl(e: ProviderException): Boolean = when (e) {
         is ProviderException.UnauthorizedException, is ProviderException.ForbiddenException,
         is ProviderException.RateLimitException, is ProviderException.NotFoundException -> false
@@ -1394,6 +1430,12 @@ class GitHubProvider(
                   }
                 }
               }
+            }
+        """.trimIndent()
+
+        val OPEN_PR_COUNT_QUERY = """
+            query(${'$'}q: String!) {
+              search(query: ${'$'}q, type: ISSUE) { issueCount }
             }
         """.trimIndent()
 

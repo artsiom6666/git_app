@@ -83,6 +83,16 @@ interface BitbucketApi {
         @Query("fields") fields: String = BB_PR_LIST_FIELDS,
     ): Response<BbPaginated<BbPr>>
 
+    @GET("workspaces/{workspace}/pullrequests")
+    suspend fun listWorkspacePullRequests(
+        @Path("workspace") workspace: String,
+        @Query("state") state: String = "OPEN",
+        @Query("pagelen") pagelen: Int = 1,
+        @Query("page") page: Int = 1,
+        @Query("q") q: String? = null,
+        @Query("fields") fields: String = "size",
+    ): Response<BbPaginated<BbPr>>
+
     @GET
     suspend fun nextPrPage(@Url url: String): Response<BbPaginated<BbPr>>
 

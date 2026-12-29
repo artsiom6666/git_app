@@ -60,6 +60,12 @@ interface GitHostingProvider {
     suspend fun listAllOpenPullRequests(cursor: String? = null, pageSize: Int = 50): PageResult<PullRequestSummary> =
         listAuthoredPullRequests(cursor, pageSize)
 
+    /**
+     * Lightweight total count of open PRs for the All open section without fetching PR pages.
+     * Returns null when the provider/token cannot compute a count cheaply.
+     */
+    suspend fun countAllOpenPullRequests(): Int? = null
+
     /** Bounded-concurrency enrichment of current requested-changes state for non-GraphQL sources. */
     suspend fun enrichReviewStates(prs: List<PullRequestSummary>): List<PullRequestSummary>
 
@@ -68,6 +74,10 @@ interface GitHostingProvider {
 
     suspend fun getComments(prKey: PrKey): List<Comment>
     suspend fun getInlineComments(prKey: PrKey): List<Comment>
+
+    /** Fetches general and inline comments together (lets providers sharing one endpoint fetch once). */
+    suspend fun getAllComments(prKey: PrKey): Pair<List<Comment>, List<Comment>> =
+        Pair(getComments(prKey), getInlineComments(prKey))
     suspend fun getReviews(prKey: PrKey): List<ReviewEvent>
     suspend fun getCommits(prKey: PrKey, page: Int = 1, perPage: Int = 100): PageResult<CommitInfo>
     suspend fun addGeneralComment(prKey: PrKey, body: String): Comment

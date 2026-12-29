@@ -266,6 +266,16 @@ class PrActionUseCases @Inject constructor(
         }
     }
 
+    /** Closes (GitHub state=closed) or declines (Bitbucket /decline) an open pull request without merging. */
+    suspend fun closePullRequest(workspaceId: String, pr: PullRequestSummary): OperationState<String> {
+        if (!pr.isOpen) return OperationState.PermissionError("Pull request is already closed or merged.")
+        return runMutation(workspaceId) {
+            provider(sessionManager, workspaceId).cancelPullRequest(pr)
+            afterSuccessfulMutation(workspaceId, pr.prKey())
+            "Closed pull request #${pr.number}."
+        }
+    }
+
     suspend fun createDraftAndReviewers(
         workspaceId: String,
         input: CreatePrInput,

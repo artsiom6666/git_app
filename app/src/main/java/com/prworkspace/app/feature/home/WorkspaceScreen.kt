@@ -69,6 +69,7 @@ private data class WsSectionSpec(
     val id: String,
     val title: String,
     val items: List<PullRequestItem>,
+    val countOverride: Int? = null,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -87,6 +88,7 @@ fun WorkspaceScreen(
     onRemoveWorkspace: () -> Unit,
     onSearchChange: (String) -> Unit = {},
     onToggleSection: (String) -> Unit = {},
+    onRefreshAllOpenCount: () -> Unit = {},
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     var filterMenuExpanded by remember { mutableStateOf(false) }
@@ -102,7 +104,12 @@ fun WorkspaceScreen(
         WsSectionSpec(PrSection.NEEDS_ATTENTION.name, PrSection.NEEDS_ATTENTION.displayTitle, state.sections[PrSection.NEEDS_ATTENTION].orEmpty()),
         WsSectionSpec(PrSection.ASSIGNED_TO_ME.name, PrSection.ASSIGNED_TO_ME.displayTitle, state.sections[PrSection.ASSIGNED_TO_ME].orEmpty()),
         WsSectionSpec(PrSection.MY_OPEN_PRS.name, PrSection.MY_OPEN_PRS.displayTitle, state.sections[PrSection.MY_OPEN_PRS].orEmpty()),
-        WsSectionSpec(WorkspaceOpenPrs.ALL_OPEN_SECTION_ID, WorkspaceOpenPrs.ALL_OPEN_SECTION_TITLE, state.allOpenPrs),
+        WsSectionSpec(
+            WorkspaceOpenPrs.ALL_OPEN_SECTION_ID,
+            WorkspaceOpenPrs.ALL_OPEN_SECTION_TITLE,
+            state.allOpenPrs,
+            countOverride = state.allOpenTotalCount,
+        ),
     )
     val visibleSpecs = sectionSpecs
         .map { spec ->
@@ -111,9 +118,15 @@ fun WorkspaceScreen(
             } else {
                 spec.items
             }
-            spec.copy(items = filtered)
+            val effectiveCount = if (searching) filtered.size else (spec.countOverride ?: filtered.size)
+            spec.copy(items = filtered, countOverride = effectiveCount)
         }
         .let { list -> if (searching) list.filter { it.items.isNotEmpty() } else list }
+
+    // Refresh the cheap total count when returning to this screen (e.g. after closing a PR).
+    androidx.compose.runtime.LaunchedEffect(ws?.id) {
+        if (ws?.enabled == true) onRefreshAllOpenCount()
+    }
 
     Scaffold(
         topBar = {
@@ -294,17 +307,41 @@ fun WorkspaceScreen(
                         item(key = "ws_sec_${spec.id}") {
                             CollapsibleSectionHeader(
                                 title = spec.title,
-                                count = spec.items.size,
+                                count = spec.countOverride ?: spec.items.size,
                                 expanded = expanded,
                                 onToggle = { onToggleSection(spec.id) },
                                 testTag = "ws_section_header_${spec.id}",
                             )
                         }
                         if (expanded) {
+                            if (spec.id == WorkspaceOpenPrs.ALL_OPEN_SECTION_ID) {
+                                item(key = "ws_all_open_status") {
+                                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp)) {
+                                        if (state.allOpenTotalCount != null) {
+                                            Text(
+                                                "${state.allOpenTotalCount} open on provider • ${state.allOpenPrs.size} loaded locally",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        if (state.isAllOpenLoading) {
+                                            Text(
+                                                "Loading All open PRs…",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             if (spec.items.isEmpty()) {
                                 item(key = "ws_empty_${spec.id}") {
                                     Text(
-                                        "None",
+                                        if (spec.id == WorkspaceOpenPrs.ALL_OPEN_SECTION_ID && (state.isAllOpenLoading || !state.allOpenLoadedOnce)) {
+                                            "Loading…"
+                                        } else {
+                                            "None"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),

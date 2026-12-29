@@ -33,6 +33,7 @@ import com.prworkspace.app.data.local.toEntity
 import com.prworkspace.app.data.remote.AppJson
 import com.prworkspace.app.data.remote.ProviderSessionManager
 import com.prworkspace.app.domain.pr.FileListPage
+import com.prworkspace.app.domain.pr.GitHostingProvider
 import com.prworkspace.app.domain.pr.PrSummaryMerger
 import com.prworkspace.app.domain.pr.ReviewStateCalculator
 import kotlinx.coroutines.CancellationException
@@ -101,14 +102,15 @@ class PrRepository @Inject constructor(
     )
 
     /**
-     * Syncs a single workspace's queues concurrently (Assigned, Authored, All open run in parallel and
-     * merge into Room independently). Never throws provider/network errors to the caller; per-queue
-     * failures are recorded and cached data is preserved and surfaced as stale.
+     * Syncs a single workspace's queues concurrently (Assigned and Authored always; All open only when
+     * maxAllOpenPages > 0, since All open items are loaded on demand when the user opens that section).
+     * Never throws provider/network errors to the caller; per-queue failures are recorded and cached data
+     * is preserved and surfaced as stale.
      */
     suspend fun syncWorkspace(
         workspaceId: String,
         maxPagesPerQueue: Int = 4,
-        maxAllOpenPages: Int = 1,
+        maxAllOpenPages: Int = 0,
         maxAssignedPages: Int = maxPagesPerQueue,
     ): WorkspaceSyncReport {
         val ws = workspaceRepository.getById(workspaceId) ?: return WorkspaceSyncReport(
@@ -235,43 +237,12 @@ class PrRepository @Inject constructor(
                     }
                 }
 
-                // All open PRs queue (visible repositories, not only authored/assigned). Lighter payload sets
-                // reviewStatesLoaded=false so PrSummaryMerger never overwrites enriched review states.
+                // All open PRs items are deferred until the user opens the All open section.
                 val allOpenAsync = async {
-                    val sliceKeys = LinkedHashSet<Pair<String, String>>()
-                    try {
-                        var cursor: String? = null
-                        var pageIndex = 0
-                        var exhausted = false
-                        while (pageIndex < maxAllOpenPages) {
-                            val pageResult = provider.listAllOpenPullRequests(cursor, pageSize = 50)
-                            val currentCached = pullRequestDao.getForWorkspace(workspaceId).associateBy { it.repoId to it.prId }
-                            val merged = pageResult.items.filter { it.state == PrState.OPEN }.map { fresh ->
-                                val key = fresh.repositoryId to fresh.id
-                                sliceKeys.add(key)
-                                PrSummaryMerger.mergeWithCache(
-                                    fresh.copy(reviewStatesLoaded = false),
-                                    currentCached[key]?.toDomain(),
-                                ).toEntity(workspaceId, currentCached[key]?.detailSyncedAt)
-                            }
-                            if (merged.isNotEmpty()) pullRequestDao.upsertAll(merged)
-                            pageIndex++
-                            cursor = pageResult.nextCursor
-                            if (!pageResult.hasNext) {
-                                exhausted = true
-                                break
-                            }
-                        }
-                        syncStateDao.upsert(
-                            QueueSyncStateEntity(workspaceId, "ALL_OPEN", cursor, exhausted, clock.nowMillis(), null)
-                        )
-                        QueueSliceResult(syncedKeys = sliceKeys, exhausted = exhausted)
-                    } catch (c: CancellationException) {
-                        throw c
-                    } catch (e: Throwable) {
-                        val msg = Redactor.redact(e.message ?: "Failed to sync all open PRs")
-                        syncStateDao.upsert(QueueSyncStateEntity(workspaceId, "ALL_OPEN", null, false, clock.nowMillis(), msg))
-                        QueueSliceResult(errorKey = "allOpen", errorMessage = msg, failure = e, syncedKeys = sliceKeys)
+                    if (maxAllOpenPages <= 0) {
+                        QueueSliceResult(exhausted = false)
+                    } else {
+                        fetchAndCacheAllOpenSlice(provider, workspaceId, maxPages = maxAllOpenPages, fromPersistedCursor = false)
                     }
                 }
 
@@ -289,7 +260,7 @@ class PrRepository @Inject constructor(
                     slice.failure?.let { queueFailures.add(it) }
                 }
             }
-            val allOpenFullySynced = allOpenSlice.exhausted
+            val allOpenFullySynced = maxAllOpenPages > 0 && allOpenSlice.exhausted
 
             // Prune stale open rows ONLY when every queue completed and ALL_OPEN reached the end of all repos.
             // Otherwise a partial page window or later Home/background refresh would delete ALL_OPEN PRs loaded from other pages.
@@ -360,6 +331,83 @@ class PrRepository @Inject constructor(
         }.awaitAll()
     }
 
+    private val allOpenCountCache = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    fun cachedAllOpenCount(workspaceId: String): Int? = allOpenCountCache[workspaceId]
+
+    /** Fetches only the total All-open count (no PR list fan-out) and caches it in memory. */
+    suspend fun refreshAllOpenCount(workspaceId: String): Int? {
+        val fresh = try {
+            sessionManager.providerFor(workspaceId).countAllOpenPullRequests()
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+            null
+        }
+        if (fresh != null) allOpenCountCache[workspaceId] = fresh
+        return fresh ?: allOpenCountCache[workspaceId]
+    }
+
+    /** Explicitly loads All open PR items (first pages from cursor start) when the section is opened/refreshed. */
+    suspend fun refreshAllOpenQueue(workspaceId: String, maxPages: Int = 3): Result<Int> {
+        return try {
+            val provider = sessionManager.providerFor(workspaceId)
+            val slice = fetchAndCacheAllOpenSlice(provider, workspaceId, maxPages = maxPages, fromPersistedCursor = false)
+            if (slice.failure != null) {
+                Result.failure(IllegalStateException(slice.errorMessage ?: "Failed to load All open PRs", slice.failure))
+            } else {
+                Result.success(slice.syncedKeys.size)
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: Throwable) {
+            Result.failure(IllegalStateException(Redactor.redact(e.message ?: "Failed to load All open PRs"), e))
+        }
+    }
+
+    private suspend fun fetchAndCacheAllOpenSlice(
+        provider: GitHostingProvider,
+        workspaceId: String,
+        maxPages: Int,
+        fromPersistedCursor: Boolean,
+    ): QueueSliceResult {
+        val sliceKeys = LinkedHashSet<Pair<String, String>>()
+        var cursor: String? = if (fromPersistedCursor) syncStateDao.get(workspaceId, "ALL_OPEN")?.nextCursor else null
+        try {
+            var pageIndex = 0
+            var exhausted = false
+            while (pageIndex < maxPages) {
+                val pageResult = provider.listAllOpenPullRequests(cursor, pageSize = 50)
+                val currentCached = pullRequestDao.getForWorkspace(workspaceId).associateBy { it.repoId to it.prId }
+                val merged = pageResult.items.filter { it.state == PrState.OPEN && !it.isDraft }.map { fresh ->
+                    val key = fresh.repositoryId to fresh.id
+                    sliceKeys.add(key)
+                    PrSummaryMerger.mergeWithCache(
+                        fresh.copy(reviewStatesLoaded = false),
+                        currentCached[key]?.toDomain(),
+                    ).toEntity(workspaceId, currentCached[key]?.detailSyncedAt)
+                }
+                if (merged.isNotEmpty()) pullRequestDao.upsertAll(merged)
+                pageIndex++
+                cursor = pageResult.nextCursor
+                if (!pageResult.hasNext) {
+                    exhausted = true
+                    break
+                }
+            }
+            syncStateDao.upsert(
+                QueueSyncStateEntity(workspaceId, "ALL_OPEN", cursor, exhausted, clock.nowMillis(), null)
+            )
+            return QueueSliceResult(syncedKeys = sliceKeys, exhausted = exhausted)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: Throwable) {
+            val msg = Redactor.redact(e.message ?: "Failed to sync all open PRs")
+            syncStateDao.upsert(QueueSyncStateEntity(workspaceId, "ALL_OPEN", cursor, false, clock.nowMillis(), msg))
+            return QueueSliceResult(errorKey = "allOpen", errorMessage = msg, failure = e, syncedKeys = sliceKeys)
+        }
+    }
+
     /** Incremental load-more for a single queue using persisted queue cursor. */
     suspend fun loadMoreQueue(workspaceId: String, queueType: String): Result<Int> {
         return try {
@@ -371,7 +419,7 @@ class PrRepository @Inject constructor(
             val result = when (queueType) {
                 "ASSIGNED" -> provider.listAssignedPullRequests(cursor, 50)
                 "ALL_OPEN" -> provider.listAllOpenPullRequests(cursor, 50).let { page ->
-                    page.copy(items = page.items.map { it.copy(reviewStatesLoaded = false) })
+                    page.copy(items = page.items.map { it.copy(reviewStatesLoaded = false) }.filter { !it.isDraft })
                 }
                 else -> provider.listAuthoredPullRequests(cursor, 50)
             }
@@ -431,8 +479,10 @@ class PrRepository @Inject constructor(
             val freshPr = provider.getPullRequest(prKey)
             val capabilities = runCatchingNonCancellationDetail { provider.getCapabilities(freshPr) }
                 ?: defaultCapabilitiesFor(freshPr)
-            val generalComments = runCatchingNonCancellationDetail { provider.getComments(prKey) } ?: emptyList()
-            val inlineComments = runCatchingNonCancellationDetail { provider.getInlineComments(prKey) } ?: emptyList()
+            val fetchedComments = runCatchingNonCancellationDetail { provider.getAllComments(prKey) }
+            val commentError = if (fetchedComments == null) "Could not load latest comments — showing cached comments." else null
+            val generalComments = fetchedComments?.first ?: cachedComments.filter { !it.isInline }.map { it.toDomain() }
+            val inlineComments = fetchedComments?.second ?: cachedComments.filter { it.isInline }.map { it.toDomain() }
             val reviews = runCatchingNonCancellationDetail { provider.getReviews(prKey) } ?: emptyList()
             val commitsPage = runCatchingNonCancellationDetail { provider.getCommits(prKey, 1, 50) }
             val commits = commitsPage?.items.orEmpty()
@@ -445,9 +495,11 @@ class PrRepository @Inject constructor(
             pullRequestDao.upsert(mergedPr.toEntity(workspaceId, clock.nowMillis()))
             pullRequestDao.touchDetailSyncedAt(workspaceId, prKey.repositoryFullName, prKey.number.toString(), clock.nowMillis())
 
-            val commentEntities = generalComments.map { it.toEntity(workspaceId, mergedPr, isInline = false) } +
-                inlineComments.map { it.toEntity(workspaceId, mergedPr, isInline = true) }
-            commentDao.replaceForPr(workspaceId, prKey.repositoryFullName, prKey.number.toString(), commentEntities)
+            if (fetchedComments != null) {
+                val commentEntities = generalComments.map { it.toEntity(workspaceId, mergedPr, isInline = false) } +
+                    inlineComments.map { it.toEntity(workspaceId, mergedPr, isInline = true) }
+                commentDao.replaceForPr(workspaceId, prKey.repositoryFullName, prKey.number.toString(), commentEntities)
+            }
 
             val effectiveReviews = if (reviews.isNotEmpty()) reviews else {
                 // If provider returns empty review list (e.g. Bitbucket participants model), retain prior cached review history.
@@ -467,7 +519,7 @@ class PrRepository @Inject constructor(
                 commits = commits,
                 commitsTruncated = commitsPage?.hasNext ?: false,
             )
-            PrDetailSnapshot(details, isStale = false, errorMessage = null, lastDetailSyncedAt = clock.nowMillis())
+            PrDetailSnapshot(details, isStale = false, errorMessage = commentError, lastDetailSyncedAt = clock.nowMillis())
         } catch (c: CancellationException) {
             throw c
         } catch (e: Throwable) {
